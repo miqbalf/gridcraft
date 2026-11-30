@@ -366,7 +366,7 @@ pub(super) fn paste_options_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo
         return;
     }
     let lang = crate::i18n::current(ui.ctx());
-    let resp = ui.interact(button, egui::Id::new("gridcraft.paste_options_tag"), Sense::click()).on_hover_text(lang.tr("Paste Options"));
+    let resp = ui.interact(button, egui::Id::unique("gridcraft.paste_options_tag"), Sense::click()).on_hover_text(lang.tr("Paste Options"));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, lang.tr("Paste Options")));
     let t = Tokens::get(ui.ctx());
     let p = ui.painter();
