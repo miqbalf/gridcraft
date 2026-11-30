@@ -57,6 +57,7 @@ pub const FREE: &[&str] = &[
     "edit.flashFill",
     "edit.formatPainter",
     "edit.paste",
+    "edit.pasteOptions",
     "edit.pasteSpecial",
     "edit.replace",
     "formulas.autoSum",

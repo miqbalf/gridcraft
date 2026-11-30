@@ -80,6 +80,15 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
     let src_wb = clip.wb.clone();
     let Some(src_sheet) = src_wb.sheet(clip.sheet) else { return Err(EngineError::Other("The copied sheet no longer exists.".into())) };
     let src_sheet_name = src_sheet.name.clone();
+    // While editing live, merged areas, notes, links, validation rules and pictures in cells are
+    // not shared yet: a paste leaves them out (and says which) instead of being refused whole.
+    let live = s.observing() && !cut_move;
+    let mut dropped: Vec<&'static str> = Vec::new();
+    let mut leave_out = |what: &'static str| {
+        if !dropped.contains(&what) {
+            dropped.push(what);
+        }
+    };
     edit(s, |cx| {
         // Styles from another workbook must be re-interned.
         let dest_name = cx.wb.sheet(dest_sheet).map(|sh| sh.name.clone()).unwrap_or_default();
@@ -325,21 +334,35 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                     match what {
                         What::Comments => {
                             if let Some(cm) = src_sheet.comments.get(&sc).cloned() {
-                                cx.sheet_mut(dest_sheet)?.comments.insert(dest, cm);
+                                if live {
+                                    leave_out("notes");
+                                } else {
+                                    cx.sheet_mut(dest_sheet)?.comments.insert(dest, cm);
+                                }
                             }
                         }
                         What::All => {
                             if let Some(cm) = src_sheet.comments.get(&sc).cloned() {
-                                cx.sheet_mut(dest_sheet)?.comments.insert(dest, cm);
+                                if live {
+                                    leave_out("notes");
+                                } else {
+                                    cx.sheet_mut(dest_sheet)?.comments.insert(dest, cm);
+                                }
                             }
                             if let Some(h) = src_sheet.hyperlinks.get(&sc).cloned() {
-                                cx.sheet_mut(dest_sheet)?.hyperlinks.insert(dest, h);
+                                if live {
+                                    leave_out("links");
+                                } else {
+                                    cx.sheet_mut(dest_sheet)?.hyperlinks.insert(dest, h);
+                                }
                             }
                             cx.sheet_mut(dest_sheet)?.set_cell(dest, new);
                         }
                         _ => cx.sheet_mut(dest_sheet)?.set_cell(dest, new),
                     }
-                    if let Some(picture) = new_picture {
+                    if live && new_picture != old_picture {
+                        leave_out("pictures in cells");
+                    } else if let Some(picture) = new_picture {
                         cx.sheet_mut(dest_sheet)?.cell_pictures.insert(dest, picture);
                     }
                     cx.touch(dest_sheet, dest);
@@ -347,7 +370,11 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
             }
         }
         let pasted = RangeRef::new(at, at.offset_clamped(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1));
-        if !link && matches!(what, What::All | What::AllExceptBorders | What::Validation) {
+        if live && !link && matches!(what, What::All | What::AllExceptBorders | What::Validation) {
+            if !src_sheet.validations.is_empty() {
+                leave_out("data validation");
+            }
+        } else if !link && matches!(what, What::All | What::AllExceptBorders | What::Validation) {
             paste_validations(cx, src_sheet, src, dest_sheet, pasted, PasteMode { transpose, skip_blanks, skip_rows: &skip_rows })?;
         }
         if what == What::ColumnWidths {
@@ -367,7 +394,11 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
         }
         // Merged areas inside the copied block travel with it.
         if matches!(what, What::All | What::Formats) && !transpose {
-            let merges: Vec<RangeRef> = src_sheet.merges.iter().filter(|m| src.contains_range(m)).copied().collect();
+            let mut merges: Vec<RangeRef> = src_sheet.merges.iter().filter(|m| src.contains_range(m)).copied().collect();
+            if live && !merges.is_empty() {
+                leave_out("merged cells");
+                merges.clear();
+            }
             for m in merges {
                 let dr = at.row as i64 - src.start.row as i64;
                 let dc = at.col as i64 - src.start.col as i64;
@@ -407,7 +438,11 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
     if cut_move {
         s.clipboard = None;
     }
-    Ok(json!({"pasted": s.doc()?.selection.a1()}))
+    let mut result = json!({"pasted": s.doc()?.selection.a1()});
+    if !dropped.is_empty() {
+        result["dropped"] = json!(dropped);
+    }
+    Ok(result)
 }
 
 /// Most cells one Paste Link writes (it writes a formula into every cell of the copied area,

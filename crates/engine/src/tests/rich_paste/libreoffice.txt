@@ -1,0 +1,2 @@
+Species	Height
+Teak	12.50

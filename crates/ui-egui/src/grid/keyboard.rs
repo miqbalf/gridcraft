@@ -63,7 +63,12 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
             egui::Event::Cut => {
                 app.copy_to_clipboard(ctx, "edit.cut");
             }
-            egui::Event::Paste(text) => app.paste_external(text),
+            // Cmd/Ctrl+Shift+V pastes values only, as in spreadsheets on the web (the browser's
+            // own "paste as plain text" key sends the same paste with the text alone).
+            egui::Event::Paste(text) => {
+                let values = ctx.input(|i| i.modifiers.shift && i.modifiers.command);
+                app.paste_external_as(text, if values { "values" } else { "keep" });
+            }
             // A picture with no text on the clipboard (a screenshot, a browser image) is pasted as
             // a floating picture at the active cell, as Excel does.
             egui::Event::PasteImage(image) => app.paste_color_image(&image),

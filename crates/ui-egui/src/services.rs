@@ -49,6 +49,9 @@ pub struct Services {
     /// gets it from egui's `Event::Paste`). `None` from the host, or no service (web), pastes
     /// GridCraft's own clipboard.
     pub paste_text: Option<Box<dyn FnMut() -> Option<String>>>,
+    /// Web: start reading the clipboard's text for the ribbon and menu Paste (the browser answers
+    /// later, into the inbox). Reading only text asks for no permission in most browsers.
+    pub read_text_async: Option<Box<dyn Fn(TextInbox)>>,
     /// Read the picture on the system clipboard for the ribbon and menu Paste commands when it
     /// holds no text (Cmd/Ctrl+V gets it from egui's `Event::PasteImage`).
     pub paste_image: Option<Box<dyn FnMut() -> Option<image::RgbaImage>>>,
@@ -94,6 +97,9 @@ pub struct Services {
 
 /// Shared queue of files read asynchronously (browser file picker, drag and drop).
 pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// The clipboard text a browser read for the ribbon Paste, or why it couldn't.
+pub type TextInbox = std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>;
 
 /// Which parts of the app's own window chrome are drawn. Everything is on by default; a host
 /// that embeds the sheet in its own window (and owns files itself) can turn off the title bar

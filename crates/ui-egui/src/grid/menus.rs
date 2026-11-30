@@ -343,6 +343,58 @@ pub(super) fn fill_options_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo,
     }
 }
 
+/// The Paste Options choices, as the button's menu lists them.
+const PASTE_CHOICES: [(&str, &str); 4] = [("Keep Source Formatting", "keep"), ("Values Only", "values"), ("Formatting Only", "formats"), ("Transpose", "transpose")];
+
+/// The Paste Options button below the bottom-right corner of the cells the last paste wrote. Its
+/// menu makes that paste again keeping the source formatting, as values only, as formatting only
+/// or transposed (`edit.pasteOptions`, one undo step each). It shows while the workbook is still
+/// as the paste left it (the engine's [`gridcraft_engine::Session::paste_options`]); any other
+/// change, a co-author's too, takes it away. Formatting Only is offered when the paste had
+/// formatting.
+pub(super) fn paste_options_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, sh: &Sheet) {
+    let Some(options) = app.session.paste_options() else { return };
+    let on_sheet = app.session.active().is_some_and(|d| d.wb.active_sheet() == options.sheet);
+    if !on_sheet || app.editor.is_some() || app.dialog.is_some() || app.grid.drag != Drag::None || app.grid.fill_tag.is_some() {
+        return;
+    }
+    let size = vec2(18.0, 18.0);
+    let corner = geo.range_rect(sh, options.area).right_bottom();
+    let button = geo.mirror_rect(Rect::from_min_size(corner + vec2(2.0, 2.0), size));
+    if !geo.mirror_rect(geo.cells).contains_rect(button) {
+        return;
+    }
+    let lang = crate::i18n::current(ui.ctx());
+    let resp = ui.interact(button, egui::Id::new("gridcraft.paste_options_tag"), Sense::click()).on_hover_text(lang.tr("Paste Options"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, lang.tr("Paste Options")));
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter();
+    p.rect_filled(button, 3.0, if resp.hovered() { t.hover } else { t.window });
+    p.rect_stroke(button, 3.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
+    // A clipboard and a drop-down arrow.
+    let c = button.center();
+    p.rect_stroke(Rect::from_min_size(pos2(c.x - 6.0, c.y - 5.0), vec2(8.0, 10.0)), 1.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
+    p.line_segment([pos2(c.x - 4.0, c.y - 6.0), pos2(c.x, c.y - 6.0)], Stroke::new(1.5, t.text));
+    p.add(egui::Shape::convex_polygon(vec![pos2(c.x + 3.0, c.y + 4.0), pos2(c.x + 8.0, c.y + 4.0), pos2(c.x + 5.5, c.y + 7.0)], t.text, Stroke::NONE));
+    let mut chosen = None;
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(200.0);
+        for (label, mode) in PASTE_CHOICES {
+            if !options.choices.contains(&mode) {
+                continue;
+            }
+            let item = ui.add(egui::Button::selectable(options.current == mode, lang.tr(label)).min_size(vec2(190.0, 20.0)));
+            if item.clicked() {
+                chosen = Some(mode);
+                ui.close();
+            }
+        }
+    });
+    if let Some(mode) = chosen {
+        app.paste_and_report("edit.pasteOptions", json!({"as": mode}));
+    }
+}
+
 /// The menu a right-drag of the fill handle opens on release, as in Excel.
 pub(super) fn fill_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool) {
     let Some((src, target, at)) = app.grid.fill_menu else { return };

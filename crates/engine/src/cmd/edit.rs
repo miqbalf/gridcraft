@@ -16,6 +16,7 @@ mod clipboard;
 mod fill;
 mod find;
 mod go_to;
+mod paste_html;
 mod paste_special;
 mod selection;
 
@@ -23,7 +24,7 @@ use cell::{cell_set, range_fill, range_set_values};
 pub(crate) use cell::{check_arg_counts, input_to_cell, is_formula_input, json_to_input, parse_typed_formula};
 #[cfg(test)]
 pub(crate) use clipboard::parse_tsv;
-use clipboard::{clear_clipboard, copy, cut, paste, range_move};
+use clipboard::{clear_clipboard, copy, cut, paste, paste_options, range_move};
 use fill::{auto_fill, fill_dir, fill_series, flash_fill};
 #[cfg(test)]
 use find::replace_ci;
@@ -86,9 +87,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Home", "Clipboard"],
             Some("Cmd+V"),
-            "{at?: \"C3\", text?: \"tab-separated text from the system clipboard\", html?: \"the clipboard's HTML flavour; cells the source recorded as numbers (x:num, sdval) stay numbers\"}",
+            "{at?: \"C3\", text?: \"tab-separated text from the system clipboard\", html?: \"the clipboard's HTML flavour: a table that shows the same cells pastes with its formatting, number formats, merged cells, exact values and formulas (Excel x:*, Google Sheets data-sheets-*, LibreOffice sdval/sdnum, GridCraft's own copy)\", as?: keep|values|formats|transpose (default keep: the source's formatting)} → {pasted, formatted?: true (the HTML's formatting was used), dropped?: [what live editing left out]}",
             has_doc,
             paste
+        ),
+        cmd!(
+            "edit.pasteOptions",
+            "Paste Options",
+            [],
+            None,
+            "{as: keep|values|formats|transpose}: makes the last paste again that way, as one undo step, while nothing else has changed the workbook since",
+            has_doc,
+            paste_options
         ),
         cmd!(
             "range.move",

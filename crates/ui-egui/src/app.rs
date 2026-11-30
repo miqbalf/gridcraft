@@ -1,7 +1,7 @@
 #[cfg(test)]
 use super::clock::monotonic_ms;
 use super::clock::now_ms;
-use super::services::{Chrome, Services};
+use super::services::{Chrome, Services, TextInbox};
 use super::state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
 #[cfg(not(target_arch = "wasm32"))]
 use super::updates_ui;
@@ -98,6 +98,7 @@ impl SheetApp {
             selected_object: None,
             chart_cache: Default::default(),
             clipboard_text_at_copy: None,
+            text_inbox: TextInbox::default(),
             cut_text: None,
             tab_run: None,
             macros: macro_ui::MacroUi::default(),
@@ -138,6 +139,8 @@ impl SheetApp {
         self.live_frame(ctx);
         // A copy of unmerged live edits stays reachable from the info bar while it waits.
         self.keep_copies_offered();
+        // The ribbon Paste's clipboard text, once the browser has answered.
+        self.take_read_text();
         // A keytip control request lives one frame: the ribbon consumes it during `ui`, and
         // anything that never reached a control (collapsed ribbon, tab switch) is dropped. One
         // made with a switch to the control's tab waits, with its window, for the next `ui` of

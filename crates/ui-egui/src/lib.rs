@@ -100,7 +100,7 @@ pub use clock::{monotonic_ms, now_ms};
 /// The shared Share hook (`ShareRoute`, `desktop_route`, `sharing_url`, `NO_NEXTCLOUD`), at the
 /// revision this crate pins, for the desktop and web shells.
 pub use craft_share;
-pub use services::{Chrome, Inbox, SaveCopy, Services};
+pub use services::{Chrome, Inbox, SaveCopy, Services, TextInbox};
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
 pub mod desktop_theme;
 
@@ -347,6 +347,8 @@ pub struct SheetApp {
     /// control-channel or MCP `edit.copy`/`edit.cut`). While the system clipboard still holds this
     /// text, GridCraft's copy is the newer one and Paste uses it.
     clipboard_text_at_copy: Option<String>,
+    /// The browser's answer to the ribbon Paste's read of the clipboard text ([`Services::read_text_async`]).
+    pub(crate) text_inbox: TextInbox,
     /// The system clipboard's text right after GridCraft's last cut (the published text, or the
     /// text noted for an unpublished cut); `None` after a copy, or once the clipboard is seen
     /// holding other text. Once the cut has been pasted, Paste leaves this text alone.

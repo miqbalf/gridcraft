@@ -723,6 +723,13 @@ fn merge_index(sh: &Sheet, rect: RangeRef) -> Option<std::collections::HashMap<C
 
 /// An HTML fragment for the same range as `plain_text`, previously produced by
 /// `display::range_text`. Large copies keep plain text only; never return a partial table.
+///
+/// Each cell carries its formatting as inline CSS that spreadsheets, word processors and browsers
+/// read (fonts, colours, fill, borders, alignment, wrapping), the number Excel reads (`x:num`,
+/// with its format as `mso-number-format`), and spans for merged cells. Gridlines are not
+/// borders and are not drawn. For a paste into GridCraft the table also carries the copy's exact
+/// styles, values and formulas (`data-gridcraft`, `data-gc-*`): custom clipboard types don't
+/// survive browsers and the system clipboard, attributes inside the HTML do.
 pub(crate) fn range_html(wb: &Workbook, sheet: usize, r: RangeRef, plain_text: &str) -> Option<String> {
     let r = crate::display::clipboard_range(r);
     if r.count() > CLIPBOARD_HTML_MAX_CELLS || plain_text.len() > CLIPBOARD_HTML_MAX_BYTES {
@@ -730,8 +737,18 @@ pub(crate) fn range_html(wb: &Workbook, sheet: usize, r: RangeRef, plain_text: &
     }
     let sh = wb.sheet(sheet)?;
     let merges = merge_index(sh, r)?;
+    let normal = wb.styles.get(gridcraft_model::StyleId::DEFAULT);
+    let mut styles: Vec<gridcraft_model::StyleId> = Vec::new();
     let mut out = ClipboardHtml(String::new());
-    write!(out, "<table{} style=\"border-collapse:collapse;font-family:Calibri,Carlito,Arial,sans-serif;font-size:11pt\">", table_dir(sh)).ok()?;
+    write!(
+        out,
+        "<table{} style=\"border-collapse:collapse;font-family:{};font-size:{}pt\" data-gridcraft=\"1\" data-gc-origin=\"{}\">",
+        table_dir(sh),
+        attr_esc(&css_font_family(&normal.font.name)),
+        normal.font.size,
+        r.start.a1()
+    )
+    .ok()?;
     for row in r.start.row..=r.end.row {
         if sh.is_row_hidden(row) {
             continue;
@@ -753,8 +770,13 @@ pub(crate) fn range_html(wb: &Workbook, sheet: usize, r: RangeRef, plain_text: &
             // is outside the range or hidden. This matches the plain-text copy.
             let text = crate::display::cell_text(wb, sh, c);
             let dir = CellDir::of(sh, c, &text);
-            let css = html_cell_css(wb, sh, c, dir);
-            write!(out, "<td style=\"border:1px solid #d4d4d4;padding:2px 4px;white-space:pre-wrap;{css}\"{}{span}>", dir.attr()).ok()?;
+            let style_id = sh.style_id(c);
+            let css = clip_cell_css(wb, sh, c, dir);
+            let index = styles.iter().position(|s| *s == style_id).unwrap_or_else(|| {
+                styles.push(style_id);
+                styles.len() - 1
+            });
+            write!(out, "<td style=\"{}\"{}{span} data-gc-s=\"{index}\"{}>", attr_esc(&css), dir.attr(), cell_data(sh, c)).ok()?;
             let mut chars = text.chars().peekable();
             while let Some(ch) = chars.next() {
                 match ch {
@@ -766,9 +788,9 @@ pub(crate) fn range_html(wb: &Workbook, sheet: usize, r: RangeRef, plain_text: &
                         if chars.peek() == Some(&'\n') {
                             chars.next();
                         }
-                        out.write_str("<br>")
+                        out.write_str(SAME_CELL_BR)
                     }
-                    '\n' => out.write_str("<br>"),
+                    '\n' => out.write_str(SAME_CELL_BR),
                     _ => out.write_char(ch),
                 }
                 .ok()?;
@@ -778,7 +800,175 @@ pub(crate) fn range_html(wb: &Workbook, sheet: usize, r: RangeRef, plain_text: &
         out.write_str("</tr>").ok()?;
     }
     out.write_str("</table>").ok()?;
+    // The copy's exact styles, once each, for a paste into GridCraft.
+    let list: Vec<serde_json::Value> = styles.iter().map(|id| serde_json::to_value(wb.styles.get(*id)).unwrap_or(serde_json::Value::Null)).collect();
+    let attr = format!(" data-gc-styles=\"{}\"", attr_esc(&serde_json::Value::Array(list).to_string()));
+    let at = out.0.find(" data-gridcraft=")?;
+    if attr.len() > CLIPBOARD_HTML_MAX_BYTES.saturating_sub(out.0.len()) {
+        return None;
+    }
+    out.0.insert_str(at, &attr);
     Some(out.0)
+}
+
+/// A line break inside a cell: Excel reads a plain `<br>` as the start of a new row.
+const SAME_CELL_BR: &str = "<br style=\"mso-data-placement:same-cell\">";
+
+/// `s` escaped for a double-quoted attribute.
+fn attr_esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// A font name as a CSS `font-family` value, with a generic family after it.
+fn css_font_family(name: &str) -> String {
+    let generic = if name.to_ascii_lowercase().contains("mono") || name.eq_ignore_ascii_case("Courier New") || name.eq_ignore_ascii_case("Consolas") {
+        "monospace"
+    } else if name.to_ascii_lowercase().contains("serif") && !name.to_ascii_lowercase().contains("sans") || name.eq_ignore_ascii_case("Times New Roman") || name.eq_ignore_ascii_case("Cambria") || name.eq_ignore_ascii_case("Georgia") {
+        "serif"
+    } else {
+        "sans-serif"
+    };
+    format!("'{}',{generic}", name.replace(['\'', '\\'], ""))
+}
+
+/// A cell's exact content for a paste into GridCraft, and the value Excel reads: `x:num` for a
+/// number, `x:bool`, `x:err`, `x:str` for text; `data-gc-v` (typed) and `data-gc-f` (the formula
+/// as copied from this cell).
+fn cell_data(sh: &Sheet, c: CellRef) -> String {
+    let value = sh.value(c);
+    let mut out = String::new();
+    match &value {
+        gridcraft_core::Value::Number(n) => {
+            let _ = write!(out, " x:num=\"{n}\" data-gc-v=\"n:{n}\"");
+        }
+        gridcraft_core::Value::Bool(b) => {
+            let _ = write!(out, " x:bool=\"{}\" data-gc-v=\"b:{}\"", if *b { "TRUE" } else { "FALSE" }, u8::from(*b));
+        }
+        gridcraft_core::Value::Error(e) => {
+            let _ = write!(out, " x:err=\"{}\" data-gc-v=\"e:{}\"", e.as_str(), e.as_str());
+        }
+        gridcraft_core::Value::Text(t) => {
+            let _ = write!(out, " x:str data-gc-v=\"s:{}\"", attr_esc(t));
+        }
+        _ => {}
+    }
+    if let Some(cell) = sh.cell(c)
+        && let Some(f) = &cell.formula
+        && f.array.is_none()
+        && cell.py.is_none()
+    {
+        let _ = write!(out, " data-gc-f=\"={}\"", attr_esc(&f.text));
+    }
+    out
+}
+
+/// A cell's formatting as CSS for the clipboard: what other programs read back as cell
+/// formatting. Number formats go as Excel's `mso-number-format`, escaped as Excel writes it.
+fn clip_cell_css(wb: &Workbook, sh: &Sheet, c: CellRef, dir: CellDir) -> String {
+    use gridcraft_model::{BorderStyle, Underline, VAlign, VertAlign};
+    let st = wb.styles.get(sh.style_id(c));
+    let normal = wb.styles.get(gridcraft_model::StyleId::DEFAULT);
+    let mut css = String::from("padding:2px 4px;");
+    if st.font.name != normal.font.name {
+        let _ = write!(css, "font-family:{};", css_font_family(&st.font.name));
+    }
+    if st.font.size != normal.font.size {
+        let _ = write!(css, "font-size:{}pt;", st.font.size);
+    }
+    if st.font.bold {
+        css.push_str("font-weight:bold;");
+    }
+    if st.font.italic {
+        css.push_str("font-style:italic;");
+    }
+    let line = match (st.font.underline, st.font.strike) {
+        (Underline::None, false) => None,
+        (Underline::None, true) => Some("line-through"),
+        (Underline::Double | Underline::DoubleAccounting, false) => Some("underline double"),
+        (_, false) => Some("underline"),
+        (_, true) => Some("underline line-through"),
+    };
+    if let Some(line) = line {
+        let _ = write!(css, "text-decoration:{line};");
+        if matches!(st.font.underline, Underline::Double | Underline::DoubleAccounting) {
+            css.push_str("text-underline-style:double;");
+        }
+    }
+    match st.font.vert {
+        VertAlign::Superscript => css.push_str("vertical-align:super;"),
+        VertAlign::Subscript => css.push_str("vertical-align:sub;"),
+        VertAlign::Baseline => {}
+    }
+    if let Some(h) = st.font.color.hex(&wb.theme) {
+        let _ = write!(css, "color:{h};");
+    }
+    if st.fill.pattern != gridcraft_model::PatternType::None
+        && let Some(h) = st.fill.fg.hex(&wb.theme)
+    {
+        let _ = write!(css, "background:{h};");
+    }
+    let v = sh.value(c);
+    let align = match st.align.h {
+        gridcraft_model::HAlign::Center | gridcraft_model::HAlign::CenterAcross => Some("center"),
+        gridcraft_model::HAlign::Right => Some("right"),
+        gridcraft_model::HAlign::Left => Some("left"),
+        gridcraft_model::HAlign::Justify | gridcraft_model::HAlign::Distributed => Some("justify"),
+        _ if v.is_number() => Some(if sh.right_to_left { "left" } else { "right" }),
+        _ if dir == CellDir::Auto => None,
+        _ => Some("left"),
+    };
+    if let Some(align) = align {
+        let _ = write!(css, "text-align:{align};");
+    }
+    match st.align.v {
+        VAlign::Top => css.push_str("vertical-align:top;"),
+        VAlign::Center => css.push_str("vertical-align:middle;"),
+        _ => {}
+    }
+    css.push_str(if st.align.wrap { "white-space:normal;" } else { "white-space:nowrap;" });
+    for (side, line) in [("top", st.borders.top), ("right", st.borders.right), ("bottom", st.borders.bottom), ("left", st.borders.left)] {
+        let (width, kind) = match line.style {
+            BorderStyle::None => continue,
+            BorderStyle::Medium => ("1.0pt", "solid"),
+            BorderStyle::Thick => ("1.5pt", "solid"),
+            BorderStyle::Double => ("2.0pt", "double"),
+            BorderStyle::Dotted => (".5pt", "dotted"),
+            BorderStyle::Dashed | BorderStyle::DashDot | BorderStyle::DashDotDot => (".5pt", "dashed"),
+            BorderStyle::MediumDashed | BorderStyle::MediumDashDot | BorderStyle::MediumDashDotDot | BorderStyle::SlantDashDot => ("1.0pt", "dashed"),
+            BorderStyle::Thin | BorderStyle::Hair => (".5pt", "solid"),
+        };
+        let color = line.color.hex(&wb.theme).unwrap_or_else(|| "#000000".into());
+        let _ = write!(css, "border-{side}:{width} {kind} {color};");
+    }
+    let code = st.num_fmt.as_str();
+    if code != "General" {
+        let _ = write!(css, "mso-number-format:'{}';", office_escape(code));
+    }
+    css
+}
+
+/// A number format code as Excel writes it in CSS: punctuation behind a backslash, quotes as
+/// hexadecimal escapes.
+fn office_escape(code: &str) -> String {
+    let mut out = String::with_capacity(code.len() * 2);
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\'' => {
+                out.push_str(if ch == '"' { "\\0022" } else { "\\0027" });
+                // A hex escape ends at the first character that can't continue it.
+                if chars.peek().is_some_and(|n| n.is_ascii_hexdigit() || *n == ' ') {
+                    out.push(' ');
+                }
+            }
+            c if c.is_alphanumeric() || c == ' ' => out.push(c),
+            c => {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Enforce the budget while escaping, before HTML expansion can allocate a large string.

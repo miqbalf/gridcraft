@@ -1,0 +1,12 @@
+Clipboard Sample Heading
+Plain, bold, italic, underline and all three.
+Courier 14pt dark red then Georgia 9pt blue.
+A link: example.com/craft.
+	Bullet one
+	Bullet two
+	Nested bullet
+1.	Number one
+2.	Number two
+A1	B1 bold
+A2	B2
+Inline image:  after image.

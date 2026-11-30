@@ -25,13 +25,20 @@ impl SheetApp {
     }
 
     /// Paste text that came from the system clipboard (Cmd/Ctrl+V, or the ribbon and menu Paste),
-    /// with the clipboard's HTML flavour when the host can read it.
+    /// with the clipboard's HTML flavour when the host can read it: a table pastes with its
+    /// formatting.
     ///
     /// Excel pastes a cut once: after GridCraft's cut has been pasted, the system clipboard text
     /// that came with it is not pasted again over the moved block; GridCraft's own (empty)
     /// clipboard is pasted instead, which reports "Nothing to paste.". Other text means the
     /// clipboard has moved on, so the cut's text is forgotten and pastes normally later.
     pub fn paste_external(&mut self, text: String) {
+        self.paste_external_as(text, "keep");
+    }
+
+    /// [`SheetApp::paste_external`] made as `mode`: `keep` (the source's formatting), `values`
+    /// (Cmd/Ctrl+Shift+V), `formats` or `transpose`.
+    pub fn paste_external_as(&mut self, text: String, mode: &str) {
         if Self::same_clipboard_text(Some(&text), self.cut_text.as_deref()) {
             if self.session.clipboard.is_none() {
                 return self.run_or_alert("edit.paste", json!({}));
@@ -40,18 +47,52 @@ impl SheetApp {
             self.cut_text = None;
         }
         let html = self.services.paste_html.as_mut().and_then(|read| read());
-        let params = match html {
-            Some(html) => json!({"text": text, "html": html}),
-            None => json!({"text": text}),
-        };
-        self.run_or_alert("edit.paste", params);
+        let mut params = json!({"text": text, "as": mode});
+        if let Some(html) = html {
+            params["html"] = Json::String(html);
+        }
+        self.paste_and_report("edit.paste", params);
+    }
+
+    /// Runs a paste command and says what it could not bring along (while editing live).
+    pub(crate) fn paste_and_report(&mut self, id: &str, params: Json) -> Option<Json> {
+        match self.run(id, params) {
+            Ok(r) => {
+                self.report_dropped(&r);
+                Some(r)
+            }
+            Err(e) => {
+                if !self.message.as_ref().is_some_and(|(_, m)| *m == e) {
+                    self.alert(e);
+                }
+                None
+            }
+        }
+    }
+
+    /// A paste while editing live leaves out what live editing doesn't share yet (merged cells,
+    /// notes, links, validation rules, pictures in cells), and names it in the info bar.
+    fn report_dropped(&mut self, result: &Json) {
+        let Some(list) = result.get("dropped").and_then(Json::as_array).filter(|l| !l.is_empty()) else { return };
+        let lang = self.ui.language;
+        let parts: Vec<&str> = list.iter().filter_map(Json::as_str).map(|p| lang.tr(p)).collect();
+        let text = format!("{} {}", lang.tr("Pasted without what isn't shared while editing live yet:"), parts.join(", "));
+        self.notice = Some(crate::Notice { text, kind: crate::NoticeKind::Info, action: None });
     }
 
     /// Ribbon and menu Paste: paste the text on the system clipboard, as Cmd/Ctrl+V does. With no
-    /// text there but a picture, the picture is pasted. With neither, no host clipboard (web), or
-    /// the text that was there when GridCraft last copied without publishing, GridCraft's own
-    /// clipboard is pasted.
+    /// text there but a picture, the picture is pasted. With neither, no host clipboard, or the
+    /// text that was there when GridCraft last copied without publishing, GridCraft's own
+    /// clipboard is pasted. In a browser the button reads the clipboard's text only (reading its
+    /// formatting would ask for a permission): it pastes as text and says that Ctrl+V keeps the
+    /// formatting.
     pub fn paste_from_clipboard(&mut self) {
+        if self.services.paste_text.is_none()
+            && let Some(read) = self.services.read_text_async.as_ref()
+        {
+            read(self.text_inbox.clone());
+            return;
+        }
         match self.system_clipboard_text() {
             Some(text) if self.session.clipboard.is_none() || self.clipboard_text_at_copy.as_ref() != Some(&text) => self.paste_external(text),
             Some(_) => self.run_or_alert("edit.paste", json!({})),
@@ -59,6 +100,26 @@ impl SheetApp {
                 Some(image) => self.paste_picture(image),
                 None => self.run_or_alert("edit.paste", json!({})),
             },
+        }
+    }
+
+    /// A browser's answer to the ribbon Paste's read of the clipboard text, on a later frame.
+    pub(crate) fn take_read_text(&mut self) {
+        let answer = self.text_inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        match answer {
+            Some(Ok(text)) if !text.is_empty() => {
+                let text = text.replace("\r\n", "\n");
+                if self.session.clipboard.is_some() && self.session.clipboard.as_ref().is_some_and(|c| Self::same_clipboard_text(Some(&c.text), Some(&text))) {
+                    // This window's own copy: its cells, formatting and all.
+                    self.run_or_alert("edit.paste", json!({}));
+                } else if self.paste_and_report("edit.paste", json!({"text": text})).is_some() {
+                    self.toast = Some(("Pasted as text. To keep the formatting, paste with Ctrl+V.".into(), crate::now_ms()));
+                }
+            }
+            Some(Ok(_)) => self.run_or_alert("edit.paste", json!({})),
+            Some(Err(_)) if self.session.clipboard.is_some() => self.run_or_alert("edit.paste", json!({})),
+            Some(Err(_)) => self.alert("The browser didn't allow reading the clipboard. Paste with Ctrl+V.".into()),
+            None => {}
         }
     }
 

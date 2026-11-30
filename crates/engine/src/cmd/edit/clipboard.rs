@@ -1,4 +1,5 @@
 use super::cell::input_to_cell;
+use super::paste_html::{PasteAs, html_clipboard};
 use super::paste_special::paste_special;
 use super::{
     Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bad, bool_param, cell_param_on, edit, json, ok, str_param,
@@ -261,17 +262,168 @@ pub(super) enum What {
     ValuesAndNumberFormats,
 }
 
+/// Paste (Ctrl+V): the system clipboard's text (and HTML) when it differs from GridCraft's own
+/// copy, else GridCraft's clipboard. `as` chooses how ([`PasteAs`]). The paste is remembered for
+/// Paste Options.
 pub(super) fn paste(s: &mut Session, p: &Json) -> Result<Json> {
+    let mode = PasteAs::parse(p, "as")?;
+    let sheet = target_sheet(s, p)?;
+    let (uid, before, selection) = {
+        let d = s.doc()?;
+        (d.uid, d.wb.clone(), d.selection.clone())
+    };
+    let (result, source, formatted) = paste_as(s, p, mode)?;
+    let d = s.doc()?;
+    s.last_paste = source.map(|source| crate::LastPaste {
+        uid,
+        sheet,
+        before,
+        selection,
+        after: d.wb.clone(),
+        area: d.selection.current(),
+        source,
+        mode: mode.name(),
+        formatted,
+    });
+    Ok(result)
+}
+
+/// Pastes as `mode`; also returns what it pasted from (for Paste Options; `None` after a cut,
+/// which pastes once) and whether that carried formatting.
+fn paste_as(s: &mut Session, p: &Json, mode: PasteAs) -> Result<(Json, Option<crate::PasteSource>, bool)> {
+    let at = p.get("at").cloned().filter(|a| !a.is_null());
     // External text (from the system clipboard) when it differs from ours.
     if let Some(text) = str_param(p, "text")
         && s.clipboard.as_ref().is_none_or(|c| c.text.trim_end_matches(['\r', '\n']) != text.trim_end_matches(['\r', '\n']))
     {
-        return paste_text(s, p, text);
+        let html = str_param(p, "html").map(str::to_string);
+        let (result, formatted) = paste_external(s, p, text, html.as_deref(), mode)?;
+        return Ok((result, Some(crate::PasteSource::External { text: text.to_string(), html, at }), formatted));
     }
-    if s.clipboard.is_none() {
-        return Err(EngineError::Other("Nothing to paste.".into()));
+    let Some(clip) = s.clipboard.clone() else { return Err(EngineError::Other("Nothing to paste.".into())) };
+    let mut params = mode.special();
+    if let Some(at) = &at {
+        params["at"] = at.clone();
     }
-    paste_special(s, &json!({"what": "all", "at": p.get("at").cloned().unwrap_or(Json::Null)}))
+    if let Some(sheet) = p.get("sheet") {
+        params["sheet"] = sheet.clone();
+    }
+    let result = paste_special(s, &params)?;
+    let source = (!clip.cut).then(|| crate::PasteSource::Internal { clip: Box::new(clip), at });
+    Ok((result, source, true))
+}
+
+/// Pastes the system clipboard's text: through its HTML table with the source's formatting when
+/// the HTML shows the same cells ([`html_clipboard`]), else as tab-separated text. Returns whether
+/// the paste carried formatting.
+fn paste_external(s: &mut Session, p: &Json, text: &str, html: Option<&str>, mode: PasteAs) -> Result<(Json, bool)> {
+    let sheet = target_sheet(s, p)?;
+    let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
+    let rows = parse_tsv(text);
+    if let Some(html) = html
+        && let Some(clip) = html_clipboard(text, &rows, html, &s.doc()?.wb, at)
+    {
+        let mut params = mode.special();
+        for key in ["at", "sheet"] {
+            if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                params[key] = v.clone();
+            }
+        }
+        let kept = s.clipboard.replace(clip);
+        let pasted = paste_special(s, &params);
+        s.clipboard = kept;
+        let mut result = pasted?;
+        result["formatted"] = Json::Bool(true);
+        return Ok((result, true));
+    }
+    match mode {
+        PasteAs::Formats => Err(EngineError::Other("There's no formatting to paste: the clipboard holds plain text only.".into())),
+        PasteAs::Transpose => {
+            let w = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let turned: Vec<Vec<String>> = (0..w).map(|c| rows.iter().map(|r| r.get(c).cloned().unwrap_or_default()).collect()).collect();
+            Ok((paste_text(s, p, turned, None)?, false))
+        }
+        PasteAs::Keep | PasteAs::Values => Ok((paste_text(s, p, rows, html)?, false)),
+    }
+}
+
+/// Paste Options: makes the last paste again as `as` ([`PasteAs`]), as one undo step, while the
+/// workbook is still exactly as that paste (or the last choice) left it.
+pub(super) fn paste_options(s: &mut Session, p: &Json) -> Result<Json> {
+    let mode = PasteAs::parse(p, "as")?;
+    let last = s.last_paste.clone().filter(|l| s.doc().is_ok_and(|d| d.uid == l.uid && std::sync::Arc::ptr_eq(&d.wb, &l.after))).ok_or_else(|| {
+        EngineError::Other("Paste Options change only the last paste, before anything else changes the workbook.".into())
+    })?;
+    if mode == PasteAs::Formats && !last.formatted {
+        return Err(EngineError::Other("There's no formatting to paste: the clipboard holds plain text only.".into()));
+    }
+    if mode.name() == last.mode {
+        return Ok(json!({"pasted": last.area.a1(), "as": last.mode}));
+    }
+    let kept = s.clipboard.clone();
+    let remade = s.grouped("Paste Options", |s| {
+        edit(s, |cx| {
+            let Some(old) = last.before.sheets.get(last.sheet).cloned() else { return Err(EngineError::NoDocument) };
+            let now = cx.wb.sheets.get(last.sheet).cloned();
+            let touched: std::collections::BTreeSet<CellRef> =
+                old.cells.iter_range(last.area).map(|(c, _)| c).chain(now.iter().flat_map(|n| n.cells.iter_range(last.area).map(|(c, _)| c)).collect::<Vec<_>>()).collect();
+            if let Some(slot) = cx.wb.sheets.get_mut(last.sheet) {
+                *slot = old;
+            }
+            for c in touched {
+                cx.touch(last.sheet, c);
+            }
+            *cx.sel = last.selection.clone();
+            Ok(())
+        })?;
+        let params = match &last.source {
+            crate::PasteSource::External { text, html, at } => {
+                let mut params = json!({"text": text, "sheet": last.sheet});
+                if let Some(html) = html {
+                    params["html"] = Json::String(html.clone());
+                }
+                if let Some(at) = at {
+                    params["at"] = at.clone();
+                }
+                // Our own copy's text would paste our clipboard instead.
+                s.clipboard = None;
+                params
+            }
+            crate::PasteSource::Internal { clip, at } => {
+                s.clipboard = Some((**clip).clone());
+                let mut params = json!({"sheet": last.sheet});
+                if let Some(at) = at {
+                    params["at"] = at.clone();
+                }
+                params
+            }
+        };
+        paste_as(s, &params, mode)
+    });
+    s.clipboard = kept;
+    let (mut result, _, _) = remade?;
+    let d = s.doc()?;
+    s.last_paste = Some(crate::LastPaste { after: d.wb.clone(), area: d.selection.current(), mode: mode.name(), ..last });
+    result["as"] = Json::String(mode.name().into());
+    Ok(result)
+}
+
+impl Session {
+    /// What Paste Options offer now: the last paste's cells and choices, while the workbook is
+    /// still as that paste left it. `None` otherwise.
+    pub fn paste_options(&self) -> Option<crate::PasteOptions> {
+        let last = self.last_paste.as_ref()?;
+        let d = self.active()?;
+        if d.uid != last.uid || !std::sync::Arc::ptr_eq(&d.wb, &last.after) {
+            return None;
+        }
+        let mut choices = vec!["keep", "values"];
+        if last.formatted {
+            choices.push("formats");
+        }
+        choices.push("transpose");
+        Some(crate::PasteOptions { sheet: last.sheet, area: last.area, current: last.mode, choices })
+    }
 }
 
 /// Drag and drop (dragging the selection's border): moves `range` so its top-left cell lands on
@@ -308,15 +460,14 @@ pub(super) fn range_move(s: &mut Session, p: &Json) -> Result<Json> {
     moved
 }
 
-fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
+fn paste_text(s: &mut Session, p: &Json, rows: Vec<Vec<String>>, html: Option<&str>) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
-    let rows: Vec<Vec<String>> = parse_tsv(text);
     let h = rows.len();
     let w = rows.iter().map(Vec::len).max().unwrap_or(0);
     // The HTML flavour, when the host passed it: the number behind each cell's shown text. Read
     // only as far as the text's own shape, so spans in the markup can't expand without bound.
-    let html = str_param(p, "html").map(|html| crate::clip_html::table_cells(html, h, w)).unwrap_or_default();
+    let html = html.map(|html| crate::clip_html::table_cells(html, h, w)).unwrap_or_default();
     edit(s, |cx| {
         for (ri, row) in rows.iter().enumerate() {
             for (ci, v) in row.iter().enumerate() {

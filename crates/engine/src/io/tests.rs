@@ -228,7 +228,8 @@ fn html_export_marks_right_to_left_sheets() {
     let clip = copied(&wb, "A1:B1");
     assert!(clip.starts_with("<table dir=\"rtl\" style="), "{clip}");
     assert_eq!(clip.matches("dir=\"auto\"").count(), 1, "{clip}");
-    assert!(clip.contains("text-align:left;\" dir=\"ltr\">-5</td>"), "{clip}");
+    let minus = clip.split("<td ").find(|c| c.contains(">-5</td>")).unwrap_or_default();
+    assert!(minus.contains("text-align:left;") && minus.contains("dir=\"ltr\""), "{clip}");
 
     let ltr = book(false, &[("A1", Value::text("Hello!"), HAlign::General)]);
     assert!(to_html(&ltr, 0).unwrap().contains("<body><table><tr>"));
@@ -286,15 +287,13 @@ fn html_export_of_latin_ltr_sheet_is_unchanged() {
              <tr><td style=\"text-align:right;\" rowspan=\"1\" colspan=\"2\">Total</td></tr>\
              </table></body></html>"
     );
-    let cell = "border:1px solid #d4d4d4;padding:2px 4px;white-space:pre-wrap;";
-    assert_eq!(
-        copied(&wb, "A1:B2"),
-        format!(
-            "<table style=\"border-collapse:collapse;font-family:Calibri,Carlito,Arial,sans-serif;font-size:11pt\">\
-                 <tr><td style=\"{cell}text-align:left;\">Name</td><td style=\"{cell}text-align:center;\">Qty</td></tr>\
-                 <tr><td style=\"{cell}text-align:left;\">Apples &amp; &lt;pears&gt;</td><td style=\"{cell}text-align:right;\">3</td></tr></table>"
-        )
-    );
+    // The clipboard table keeps the cells' text, escaping and alignment; gridlines are not
+    // written as borders.
+    let html = copied(&wb, "A1:B2");
+    assert!(html.contains(">Name</td>") && html.contains(">Apples &amp; &lt;pears&gt;</td>"), "{html}");
+    assert!(html.contains("text-align:center;") && html.contains("text-align:right;"), "{html}");
+    assert!(!html.contains("d4d4d4") && !html.contains("border-top"), "no gridlines as borders: {html}");
+    assert!(!html.contains("Total"), "only the copied range");
 }
 
 #[test]

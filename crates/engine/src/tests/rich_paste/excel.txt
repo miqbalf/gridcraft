@@ -1,0 +1,3 @@
+Item	Amount	Due	Code
+Seeds	1,234.50	1/1/2024	00123
+Planted together		25%	TRUE

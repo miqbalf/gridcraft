@@ -199,8 +199,13 @@ impl eframe::App for WebShell {
 fn services(inbox: Inbox, ctx: egui::Context) -> Services {
     let open_inbox = inbox.clone();
     let picture_ctx = ctx.clone();
+    let pasted_html = listen_for_pasted_html();
     let mut services = Services {
         copy_html: Some(Box::new(copy_html)),
+        // Cmd/Ctrl+V: the HTML of the browser's paste event, which ran (and filled the slot) before
+        // eframe turned the same event into the text paste that asks for it.
+        paste_html: Some(Box::new(move || pasted_html.borrow_mut().take().filter(|h| !h.is_empty()))),
+        read_text_async: Some(Box::new(read_text)),
         open_async: Some(Box::new(move || {
             let inbox = open_inbox.clone();
             let ctx = ctx.clone();
@@ -258,6 +263,42 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
         }),
     );
     services
+}
+
+/// Keeps the HTML of each browser paste event for the paste eframe makes of it. A capture-phase
+/// listener on the window runs before eframe's own; it only reads the event and leaves it to
+/// eframe. Each paste replaces what the last one left, so a paste never sees older HTML.
+fn listen_for_pasted_html() -> std::rc::Rc<std::cell::RefCell<Option<String>>> {
+    let slot: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::default();
+    let Some(window) = web_sys::window() else { return slot };
+    let keep = slot.clone();
+    let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
+        let html = e.clipboard_data().and_then(|d| d.get_data("text/html").ok()).unwrap_or_default();
+        *keep.borrow_mut() = Some(html);
+    });
+    let options = web_sys::AddEventListenerOptions::new();
+    options.set_capture(true);
+    if let Err(e) = window.add_event_listener_with_callback_and_add_event_listener_options("paste", on_paste.as_ref().unchecked_ref(), &options) {
+        log::warn!("paste listener: {e:?}");
+    }
+    // The listener lives as long as the page.
+    on_paste.forget();
+    slot
+}
+
+/// The ribbon and menu Paste: the clipboard's text through `navigator.clipboard.readText()`,
+/// answered into `inbox` on a later frame.
+fn read_text(inbox: gridcraft_ui_egui::TextInbox) {
+    let Some(window) = web_sys::window() else { return };
+    let clipboard = window.navigator().clipboard();
+    let promise = clipboard.read_text();
+    wasm_bindgen_futures::spawn_local(async move {
+        let answer = match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(text) => Ok(text.as_string().unwrap_or_default()),
+            Err(e) => Err(format!("{e:?}")),
+        };
+        *inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+    });
 }
 
 /// Start inside the copy gesture; deferring `write` can lose browser user activation.

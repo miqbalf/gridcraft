@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod cf;
 pub mod chart_data;
 mod chart_svg;
+mod clip_css;
 mod clip_html;
 pub mod cmd;
 pub mod display;
@@ -157,6 +158,48 @@ pub struct Clipboard {
     pub areas: Vec<RangeRef>,
     /// Trust of the source document: pasting content from a file someone else made carries it.
     pub trust: Trust,
+}
+
+/// The last Paste (Ctrl+V, `edit.paste`), which Paste Options (`edit.pasteOptions`) can make
+/// again another way while the workbook is still as that paste left it.
+#[derive(Clone, Debug)]
+pub(crate) struct LastPaste {
+    pub uid: u64,
+    pub sheet: usize,
+    /// The workbook and selection before the paste: a new choice starts from them.
+    pub before: Arc<Workbook>,
+    pub selection: Selection,
+    /// The workbook the paste (or the last choice) left: the choices apply only to it.
+    pub after: Arc<Workbook>,
+    /// The cells the paste (or the last choice) wrote.
+    pub area: RangeRef,
+    pub source: PasteSource,
+    /// How it was pasted: `keep`, `values`, `formats` or `transpose`.
+    pub mode: &'static str,
+    /// The source carried formatting (GridCraft's own clipboard or a formatted HTML table).
+    pub formatted: bool,
+}
+
+/// What a paste took its cells from.
+#[derive(Clone, Debug)]
+pub(crate) enum PasteSource {
+    /// The system clipboard's text and HTML (another program, another window).
+    External { text: String, html: Option<String>, at: Option<Json> },
+    /// GridCraft's own clipboard, as it was.
+    Internal { clip: Box<Clipboard>, at: Option<Json> },
+}
+
+/// What Paste Options offer for the last paste ([`Session::paste_options`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteOptions {
+    /// The sheet index and the pasted cells.
+    pub sheet: usize,
+    pub area: RangeRef,
+    /// The choice the paste was made with.
+    pub current: &'static str,
+    /// The choices that apply: `keep`, `values`, `formats` (only when the source had formatting),
+    /// `transpose`.
+    pub choices: Vec<&'static str>,
 }
 
 /// Whether a document's active content (macros) may run without asking the person first. There
@@ -517,6 +560,8 @@ pub struct Session {
     /// Window activation counter (most recently used order).
     activation: u64,
     pub clipboard: Option<Clipboard>,
+    /// The last paste, for Paste Options.
+    pub(crate) last_paste: Option<LastPaste>,
     pub prefs: Prefs,
     pub mode: Mode,
     /// Commands run so far, without their passwords ([`cmd::journal_params`]).

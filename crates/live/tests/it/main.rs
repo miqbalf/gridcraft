@@ -22,6 +22,8 @@ mod relay;
 #[cfg(feature = "test-util")]
 mod renew;
 #[cfg(feature = "test-util")]
+mod rich_paste;
+#[cfg(feature = "test-util")]
 mod support;
 #[cfg(feature = "test-util")]
 mod trace;
