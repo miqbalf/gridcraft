@@ -14,7 +14,7 @@ use gridcraft_core::{CellRef, RangeRef, Value};
 use gridcraft_model::{Cell, NumFmt, Style, StyleId, StyleTable, Workbook};
 
 use super::cell::input_to_cell;
-use super::{Clipboard, EngineError, Json, Result, Session, json};
+use super::{Clipboard, Json, Result, json};
 use crate::clip_css::{self, SheetsValue};
 use crate::clip_html::{self, RichCell, normalized};
 
@@ -99,13 +99,14 @@ pub(crate) fn html_clipboard(text: &str, rows: &[Vec<String>], html: &str, dest:
     if !fits(origin) {
         return None;
     }
-    let own_styles: Vec<Style> = if own { table.attr("data-gc-styles").and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default() } else { Vec::new() };
+    let own_styles: Vec<Style> =
+        if own { table.attr("data-gc-styles").and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default() } else { Vec::new() };
     let normal = dest.styles.get(StyleId::DEFAULT).clone();
     let default_font = normal.font.name.clone();
     let mut wb = Workbook::new();
     wb.date_system = dest.date_system;
     wb.styles = StyleTable::with_default(normal);
-    let src = clip_css::Source { sheets: table.sheets };
+    let page = Page { table_css: &table.css, src: clip_css::Source { sheets: table.sheets }, default_font: &default_font };
     let mut formulas = false;
     let mut cells: Vec<(CellRef, Cell)> = Vec::new();
     for (ri, row) in rows.iter().enumerate() {
@@ -115,8 +116,9 @@ pub(crate) fn html_clipboard(text: &str, rows: &[Vec<String>], html: &str, dest:
             let rich = table.rows.get(ri).and_then(|r| r.get(ci));
             let cell = match rich {
                 Some(rc) => {
-                    let style = own.then(|| rc.attr("data-gc-s").and_then(|i| i.parse::<usize>().ok()).and_then(|i| own_styles.get(i))).flatten().cloned();
-                    let made = rich_cell(field, rc, pos, style, &table.css, src, &default_font, &mut wb);
+                    let style =
+                        own.then(|| rc.attr("data-gc-s").and_then(|i| i.parse::<usize>().ok()).and_then(|i| own_styles.get(i))).flatten().cloned();
+                    let made = rich_cell(field, rc, pos, style, &page, &mut wb);
                     formulas |= made.formula.is_some();
                     made
                 }
@@ -164,26 +166,24 @@ pub(crate) fn html_clipboard(text: &str, rows: &[Vec<String>], html: &str, dest:
     })
 }
 
+/// What every cell of the pasted table shares: the table's own CSS, where it came from, and the
+/// destination's default font.
+struct Page<'a> {
+    table_css: &'a [clip_html::Decl],
+    src: clip_css::Source,
+    default_font: &'a str,
+}
+
 /// One pasted cell: the text field's input, its typed value, number format and formula from the
 /// HTML where the HTML cell shows the same text, and its style (`own` for GridCraft's copy, else
 /// the cell's CSS).
-#[allow(clippy::too_many_arguments)] // One cell's inputs from the text, the HTML and the destination.
-fn rich_cell(
-    field: &str,
-    rc: &RichCell,
-    pos: CellRef,
-    own: Option<Style>,
-    table_css: &[clip_html::Decl],
-    src: clip_css::Source,
-    default_font: &str,
-    wb: &mut Workbook,
-) -> Cell {
+fn rich_cell(field: &str, rc: &RichCell, pos: CellRef, own: Option<Style>, page: &Page, wb: &mut Workbook) -> Cell {
     let from_own = own.is_some();
     let (mut style, html_fmt) = match own {
         Some(st) => (st, None),
         None => {
             let mut st = wb.styles.get(StyleId::DEFAULT).clone();
-            let css = clip_css::apply(&mut st, &clip_css::cell_decls(table_css, rc, src), default_font);
+            let css = clip_css::apply(&mut st, &clip_css::cell_decls(page.table_css, rc, page.src), page.default_font);
             let fmt = css
                 .or_else(|| rc.attr("sdnum").and_then(clip_css::sdnum_format))
                 .or_else(|| rc.attr("data-sheets-numberformat").and_then(clip_css::sheets_number_format));
@@ -260,7 +260,7 @@ fn typed_value(rc: &RichCell) -> Option<Value> {
     }
     if let Some(v) = rc.attr("data-sheets-value").and_then(clip_css::sheets_value) {
         return Some(match v {
-            SheetsValue::Text(t) => Value::text(&t),
+            SheetsValue::Text(t) => Value::text(t.as_str()),
             SheetsValue::Number(n) => Value::number(n),
             SheetsValue::Bool(b) => Value::Bool(b),
         });

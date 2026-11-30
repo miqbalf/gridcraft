@@ -344,7 +344,8 @@ pub(super) fn fill_options_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo,
 }
 
 /// The Paste Options choices, as the button's menu lists them.
-const PASTE_CHOICES: [(&str, &str); 4] = [("Keep Source Formatting", "keep"), ("Values Only", "values"), ("Formatting Only", "formats"), ("Transpose", "transpose")];
+const PASTE_CHOICES: [(&str, &str); 4] =
+    [("Keep Source Formatting", "keep"), ("Values Only", "values"), ("Formatting Only", "formats"), ("Transpose", "transpose")];
 
 /// The Paste Options button below the bottom-right corner of the cells the last paste wrote. Its
 /// menu makes that paste again keeping the source formatting, as values only, as formatting only
@@ -375,7 +376,11 @@ pub(super) fn paste_options_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo
     let c = button.center();
     p.rect_stroke(Rect::from_min_size(pos2(c.x - 6.0, c.y - 5.0), vec2(8.0, 10.0)), 1.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
     p.line_segment([pos2(c.x - 4.0, c.y - 6.0), pos2(c.x, c.y - 6.0)], Stroke::new(1.5, t.text));
-    p.add(egui::Shape::convex_polygon(vec![pos2(c.x + 3.0, c.y + 4.0), pos2(c.x + 8.0, c.y + 4.0), pos2(c.x + 5.5, c.y + 7.0)], t.text, Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(
+        vec![pos2(c.x + 3.0, c.y + 4.0), pos2(c.x + 8.0, c.y + 4.0), pos2(c.x + 5.5, c.y + 7.0)],
+        t.text,
+        Stroke::NONE,
+    ));
     let mut chosen = None;
     egui::Popup::menu(&resp).show(|ui| {
         ui.set_min_width(200.0);
@@ -383,7 +388,7 @@ pub(super) fn paste_options_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo
             if !options.choices.contains(&mode) {
                 continue;
             }
-            let item = ui.add(egui::Button::selectable(options.current == mode, lang.tr(label)).min_size(vec2(190.0, 20.0)));
+            let item = ui.add(egui::Button::new(lang.tr(label)).frame(false).selected(options.current == mode).min_size(vec2(190.0, 20.0)));
             if item.clicked() {
                 chosen = Some(mode);
                 ui.close();

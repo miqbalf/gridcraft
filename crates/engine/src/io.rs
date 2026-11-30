@@ -811,8 +811,8 @@ pub(crate) fn range_html(wb: &Workbook, sheet: usize, r: RangeRef, plain_text: &
     Some(out.0)
 }
 
-/// A line break inside a cell: Excel reads a plain `<br>` as the start of a new row.
-const SAME_CELL_BR: &str = "<br style=\"mso-data-placement:same-cell\">";
+/// A line break inside a cell.
+const SAME_CELL_BR: &str = "<br>";
 
 /// `s` escaped for a double-quoted attribute.
 fn attr_esc(s: &str) -> String {
@@ -823,7 +823,11 @@ fn attr_esc(s: &str) -> String {
 fn css_font_family(name: &str) -> String {
     let generic = if name.to_ascii_lowercase().contains("mono") || name.eq_ignore_ascii_case("Courier New") || name.eq_ignore_ascii_case("Consolas") {
         "monospace"
-    } else if name.to_ascii_lowercase().contains("serif") && !name.to_ascii_lowercase().contains("sans") || name.eq_ignore_ascii_case("Times New Roman") || name.eq_ignore_ascii_case("Cambria") || name.eq_ignore_ascii_case("Georgia") {
+    } else if name.to_ascii_lowercase().contains("serif") && !name.to_ascii_lowercase().contains("sans")
+        || name.eq_ignore_ascii_case("Times New Roman")
+        || name.eq_ignore_ascii_case("Cambria")
+        || name.eq_ignore_ascii_case("Georgia")
+    {
         "serif"
     } else {
         "sans-serif"

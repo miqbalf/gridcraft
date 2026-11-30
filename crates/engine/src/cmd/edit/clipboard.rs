@@ -351,9 +351,11 @@ fn paste_external(s: &mut Session, p: &Json, text: &str, html: Option<&str>, mod
 /// workbook is still exactly as that paste (or the last choice) left it.
 pub(super) fn paste_options(s: &mut Session, p: &Json) -> Result<Json> {
     let mode = PasteAs::parse(p, "as")?;
-    let last = s.last_paste.clone().filter(|l| s.doc().is_ok_and(|d| d.uid == l.uid && std::sync::Arc::ptr_eq(&d.wb, &l.after))).ok_or_else(|| {
-        EngineError::Other("Paste Options change only the last paste, before anything else changes the workbook.".into())
-    })?;
+    let last = s
+        .last_paste
+        .clone()
+        .filter(|l| s.doc().is_ok_and(|d| d.uid == l.uid && std::sync::Arc::ptr_eq(&d.wb, &l.after)))
+        .ok_or_else(|| EngineError::Other("Paste Options change only the last paste, before anything else changes the workbook.".into()))?;
     if mode == PasteAs::Formats && !last.formatted {
         return Err(EngineError::Other("There's no formatting to paste: the clipboard holds plain text only.".into()));
     }
@@ -365,8 +367,12 @@ pub(super) fn paste_options(s: &mut Session, p: &Json) -> Result<Json> {
         edit(s, |cx| {
             let Some(old) = last.before.sheets.get(last.sheet).cloned() else { return Err(EngineError::NoDocument) };
             let now = cx.wb.sheets.get(last.sheet).cloned();
-            let touched: std::collections::BTreeSet<CellRef> =
-                old.cells.iter_range(last.area).map(|(c, _)| c).chain(now.iter().flat_map(|n| n.cells.iter_range(last.area).map(|(c, _)| c)).collect::<Vec<_>>()).collect();
+            let touched: std::collections::BTreeSet<CellRef> = old
+                .cells
+                .iter_range(last.area)
+                .map(|(c, _)| c)
+                .chain(now.iter().flat_map(|n| n.cells.iter_range(last.area).map(|(c, _)| c)).collect::<Vec<_>>())
+                .collect();
             if let Some(slot) = cx.wb.sheets.get_mut(last.sheet) {
                 *slot = old;
             }

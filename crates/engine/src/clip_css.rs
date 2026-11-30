@@ -221,7 +221,9 @@ fn is_generic_family(f: &str) -> bool {
 /// (as 12pt). `None` for anything else.
 fn length_pt(v: &str) -> Option<f64> {
     let v = v.trim().to_ascii_lowercase();
-    let (n, unit) = v.find(|c: char| c.is_ascii_alphabetic() || c == '%').map_or((v.as_str(), ""), |i| (v.get(..i).unwrap_or_default(), v.get(i..).unwrap_or_default()));
+    let (n, unit) = v
+        .find(|c: char| c.is_ascii_alphabetic() || c == '%')
+        .map_or((v.as_str(), ""), |i| (v.get(..i).unwrap_or_default(), v.get(i..).unwrap_or_default()));
     let n: f64 = n.trim().parse().ok().filter(|n: &f64| n.is_finite())?;
     match unit {
         "pt" => Some(n),
@@ -314,7 +316,13 @@ pub(crate) fn border(v: &str) -> Option<BorderLine> {
     }
     // Excel writes .5pt / 1.0pt / 1.5pt; browsers and Google Sheets 1px / 2px / 3px.
     let weight = if px {
-        if w < 1.5 { 1 } else if w < 2.5 { 2 } else { 3 }
+        if w < 1.5 {
+            1
+        } else if w < 2.5 {
+            2
+        } else {
+            3
+        }
     } else if w < 0.8 {
         1
     } else if w < 1.3 {
@@ -418,7 +426,8 @@ pub(crate) fn sdnum_format(v: &str) -> Option<String> {
     let mut parts = v.splitn(3, ';');
     let (_, _, code) = (parts.next()?, parts.next()?, parts.next()?);
     let code = code.trim();
-    (!code.is_empty()).then(|| if code.eq_ignore_ascii_case("general") || code.eq_ignore_ascii_case("standard") { "General".into() } else { code.to_string() })
+    (!code.is_empty())
+        .then(|| if code.eq_ignore_ascii_case("general") || code.eq_ignore_ascii_case("standard") { "General".into() } else { code.to_string() })
 }
 
 /// A Google Sheets value (`data-sheets-value`, JSON `{"1": type, "<type>": value}`): type 2 is
@@ -489,9 +498,12 @@ pub(crate) fn r1c1_to_a1(formula: &str, at: gridcraft_core::CellRef) -> Option<S
             continue;
         }
         let boundary = i == 0 || chars.get(i - 1).is_some_and(|p| !(p.is_alphanumeric() || *p == '_' || *p == '.'));
-        if boundary && (c == 'R' || c == 'r')
-            && let Some((cell, used)) = r1c1_cell(&chars[i..], at)
+        if boundary
+            && (c == 'R' || c == 'r')
+            && let Some(found) = r1c1_cell(&chars[i..], at)
         {
+            // A reference that would point off the sheet makes the formula unusable.
+            let (cell, used) = found?;
             out.push_str(&cell);
             i += used;
             continue;
@@ -516,8 +528,9 @@ fn ends_reference(chars: &[char], i: usize) -> bool {
 }
 
 /// One R1C1 cell reference at the start of `s` (`R[-1]C[2]`, `RC`, `R2C3`, `R[1]C`), as A1 text
-/// seen from `at`, and how many characters it took.
-fn r1c1_cell(s: &[char], at: gridcraft_core::CellRef) -> Option<(String, usize)> {
+/// seen from `at`, and how many characters it took. `None` when `s` doesn't start with one;
+/// `Some(None)` when it does but the cell would be off the sheet.
+fn r1c1_cell(s: &[char], at: gridcraft_core::CellRef) -> Option<Option<(String, usize)>> {
     let mut i = 1;
     let row = part(s, &mut i, at.row)?;
     if !matches!(s.get(i), Some('C' | 'c')) {
@@ -530,36 +543,37 @@ fn r1c1_cell(s: &[char], at: gridcraft_core::CellRef) -> Option<(String, usize)>
     }
     let (r, r_abs) = row;
     let (c, c_abs) = col;
+    let (Ok(r), Ok(c)) = (u32::try_from(r), u32::try_from(c)) else { return Some(None) };
     if r >= gridcraft_core::MAX_ROWS || c >= gridcraft_core::MAX_COLS {
-        return None;
+        return Some(None);
     }
     let cell = gridcraft_core::CellRef::new(r, c);
     let a1 = cell.a1();
     let letters: String = a1.chars().take_while(char::is_ascii_alphabetic).collect();
     let digits: String = a1.chars().skip_while(char::is_ascii_alphabetic).collect();
-    Some((format!("{}{letters}{}{digits}", if c_abs { "$" } else { "" }, if r_abs { "$" } else { "" }), i))
+    Some(Some((format!("{}{letters}{}{digits}", if c_abs { "$" } else { "" }, if r_abs { "$" } else { "" }), i)))
 }
 
 /// One R1C1 part after its letter: `[n]` relative, a 1-based number absolute, nothing the same
-/// row or column. The 0-based index and whether it is absolute.
-fn part(s: &[char], i: &mut usize, base: u32) -> Option<(u32, bool)> {
+/// row or column. The 0-based index (negative when off the sheet) and whether it is absolute.
+fn part(s: &[char], i: &mut usize, base: u32) -> Option<(i64, bool)> {
     match s.get(*i) {
         Some('[') => {
             let start = *i + 1;
             let end = start + s.get(start..)?.iter().position(|c| *c == ']')?;
             let n: i64 = s.get(start..end)?.iter().collect::<String>().trim().parse().ok()?;
             *i = end + 1;
-            u32::try_from(i64::from(base) + n).ok().map(|v| (v, false))
+            Some((i64::from(base).saturating_add(n), false))
         }
         Some(d) if d.is_ascii_digit() => {
             let start = *i;
             while s.get(*i).is_some_and(char::is_ascii_digit) {
                 *i += 1;
             }
-            let n: u32 = s.get(start..*i)?.iter().collect::<String>().parse().ok()?;
-            n.checked_sub(1).map(|v| (v, true))
+            let n: i64 = s.get(start..*i)?.iter().collect::<String>().parse().ok()?;
+            Some((n - 1, true))
         }
-        _ => Some((base, false)),
+        _ => Some((i64::from(base), false)),
     }
 }
 
@@ -626,13 +640,15 @@ mod tests {
         assert_eq!(sheets_value(r#"{"1":2,"2":"00123"}"#), Some(SheetsValue::Text("00123".into())));
         assert_eq!(sheets_value(r#"{"1":4,"4":0}"#), Some(SheetsValue::Bool(false)));
         assert_eq!(sheets_value("not json"), None);
-        assert_eq!(sheets_number_format(r#"{"1":2,"2":"#,##0.00","3":1}"#).as_deref(), Some("#,##0.00"));
+        assert_eq!(sheets_number_format(r##"{"1":2,"2":"#,##0.00","3":1}"##).as_deref(), Some("#,##0.00"));
     }
 
     #[test]
     fn styles_fold_in_order() {
         let mut s = Style::default();
-        let d = declarations("font-weight:700;font-style:italic;text-decoration:underline;color:#9C0006;background:#FFC7CE;mso-pattern:black none;font-family:\"Courier New\", monospace;font-size:14.0pt;text-align:center;vertical-align:middle;white-space:normal;border-bottom:1.5pt solid black");
+        let d = declarations(
+            "font-weight:700;font-style:italic;text-decoration:underline;color:#9C0006;background:#FFC7CE;mso-pattern:black none;font-family:\"Courier New\", monospace;font-size:14.0pt;text-align:center;vertical-align:middle;white-space:normal;border-bottom:1.5pt solid black",
+        );
         let nf = apply(&mut s, &d, "Calibri");
         assert_eq!(nf, None);
         assert!(s.font.bold && s.font.italic);

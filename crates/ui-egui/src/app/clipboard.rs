@@ -109,7 +109,9 @@ impl SheetApp {
         match answer {
             Some(Ok(text)) if !text.is_empty() => {
                 let text = text.replace("\r\n", "\n");
-                if self.session.clipboard.is_some() && self.session.clipboard.as_ref().is_some_and(|c| Self::same_clipboard_text(Some(&c.text), Some(&text))) {
+                if self.session.clipboard.is_some()
+                    && self.session.clipboard.as_ref().is_some_and(|c| Self::same_clipboard_text(Some(&c.text), Some(&text)))
+                {
                     // This window's own copy: its cells, formatting and all.
                     self.run_or_alert("edit.paste", json!({}));
                 } else if self.paste_and_report("edit.paste", json!({"text": text})).is_some() {

@@ -290,7 +290,8 @@ pub(crate) fn read_table(html: &str, max_rows: usize, max_cols: usize) -> Table 
                     }
                 }
                 let css = attr(attrs, "style").map(|style| crate::clip_css::declarations(&entities(style))).unwrap_or_default();
-                let rich = RichCell { num, header: name == "th", rules: page, css, attrs: kept_attrs, span: (rowspan, colspan), ..RichCell::default() };
+                let rich =
+                    RichCell { num, header: name == "th", rules: page, css, attrs: kept_attrs, span: (rowspan, colspan), ..RichCell::default() };
                 cell = Some(OpenCell { cell: rich, colspan, rowspan, inner_seen: false });
             }
             ("td" | "th", true) | ("tr", true) => {
