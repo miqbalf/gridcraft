@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use gridcraft_core::CellRef;
 use gridcraft_engine::EditReport;
-use gridcraft_model::{StyleId, Workbook};
+use gridcraft_model::{Cell, StyleId, Workbook};
 use serde_json::Value as Json;
 
 use crate::axis::AxisKind;
@@ -101,7 +101,7 @@ impl Planner<'_> {
             match ca.filter(|c| c.has_content()) {
                 None if base.is_none_or(|b| !b.has_content()) => Put::Reset,
                 None => Put::Clear,
-                Some(c) if same_place && same_content(base, Some(c)) => Put::Reset,
+                Some(c) if same_place && same_content(base, Some(c)) && self.reads_as_base(c, base, sheet.id) => Put::Reset,
                 Some(c) => {
                     let home = Home { layout: self.layout, sheet: sheet.id.0 };
                     let mut content = to_content(c, &home, self.uid);
@@ -137,6 +137,19 @@ impl Planner<'_> {
         }
         plan.cell(CellWrite { sheet: sheet.id, key: cell_key(row, col), content, fmt, style });
         Ok(())
+    }
+
+    /// Whether a cell with the base file's content also names the base file's cells: once rows
+    /// or columns moved, a formula with the base file's text can name other lines (`=SUM(A1:A8)`
+    /// typed after a row went in above row 8), and removing the key would bring back the base
+    /// file's references.
+    fn reads_as_base(&self, c: &Cell, base: Option<&Cell>, sheet: Id) -> bool {
+        if c.formula.is_none() {
+            return true;
+        }
+        let home = Home { layout: self.layout, sheet: sheet.0 };
+        let now = to_content(c, &home, self.uid).and_then(|x| x.f);
+        now.is_some() && now == base.and_then(|b| crate::ops::base_source(self.base, sheet, b))
     }
 
     /// The key a style is written under: its hash, or a minted key when another style holds it.
