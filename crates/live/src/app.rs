@@ -333,6 +333,13 @@ impl GridApp<'_> {
         let mut minted = m.lines_minted;
         let (mut calculate, mut random, mut resync, mut ordered) = (false, false, false, false);
         // A range rewrite run now leaves a note for peers editing in its range (`crate::clash`).
+        // Remote cell changes the engine has not taken yet: what this command did not see.
+        let unapplied: BTreeSet<(Id, String)> = m
+            .pending
+            .iter()
+            .filter_map(|c| if let GridChange::Cells { sheet, keys } = c { Some(keys.iter().map(move |k| (*sheet, k.clone()))) } else { None })
+            .flatten()
+            .collect();
         let mut notes: Vec<crate::clash::Note> = Vec::new();
         let mut stale: Vec<String> = Vec::new();
         for e in edits {
@@ -386,6 +393,7 @@ impl GridApp<'_> {
                         before: replay.as_ref(),
                         inserted: &inserted,
                         cells_max: m.cells_max,
+                        unapplied: &unapplied,
                     };
                     planner.report(r, &mut plan)?;
                     random |= planner.random;

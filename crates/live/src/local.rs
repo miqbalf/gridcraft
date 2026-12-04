@@ -49,6 +49,9 @@ pub(crate) struct Planner<'a> {
     pub inserted: &'a [(usize, AxisKind, u32)],
     /// The most cells one command may write ([`CELLS_MAX`]).
     pub cells_max: usize,
+    /// Cells the replica holds a remote change for that the engine has not taken yet (an undo
+    /// group was open): a write there has not seen what the replica holds.
+    pub unapplied: &'a BTreeSet<(Id, String)>,
 }
 
 /// The most cells one command may write while editing live: a sort of 50,000 rows by 20 columns.
@@ -110,8 +113,9 @@ impl Planner<'_> {
         let base = base_cell(self.base, i, row, col);
         let same_place = row.base_index() == Some(at.row) && col.base_index() == Some(at.col);
         // What this replica holds there now: a write names it, so a concurrent one is told apart.
-        let seen = || match self.doc.cell(sheet.id, &cell_key(row, col)) {
-            Entry::Set(seen) => seen.fingerprint(),
+        let key = cell_key(row, col);
+        let seen = || match self.doc.cell(sheet.id, &key) {
+            Entry::Set(seen) if !self.unapplied.contains(&(sheet.id, key.clone())) => seen.fingerprint(),
             _ => "0".to_owned(),
         };
         let content = if same_content(cb, ca) {
