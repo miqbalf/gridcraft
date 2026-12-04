@@ -116,6 +116,7 @@ impl Targets {
                 GridChange::SheetProps { sheet } => t.props.extend(layout.sheet_index(*sheet)),
                 GridChange::Styles { keys } => t.restyle(layout, doc, keys, unresolved),
                 GridChange::Meta => t.epoch = true,
+                GridChange::Notes => {}
                 GridChange::Ops { .. } | GridChange::Axis { .. } => t.layout = true,
             }
         }

@@ -333,7 +333,8 @@ impl GridApp<'_> {
         let mut minted = m.lines_minted;
         let (mut calculate, mut random, mut resync, mut ordered) = (false, false, false, false);
         // A range rewrite run now leaves a note for peers editing in its range (`crate::clash`).
-        let mut note: Option<Value> = None;
+        let mut notes: Vec<crate::clash::Note> = Vec::new();
+        let mut stale: Vec<String> = Vec::new();
         for e in edits {
             match e {
                 GridEdit::Command(r) if r.doc == m.doc => {
@@ -389,7 +390,10 @@ impl GridApp<'_> {
                     planner.report(r, &mut plan)?;
                     random |= planner.random;
                     resync |= planner.resync;
-                    note = rewrite_note(m, &layout, replica, r, replay.is_none()).or(note);
+                    if let Some((note, old)) = rewrite_note(m, &layout, replica, r, replay.is_none(), &notes) {
+                        notes.push(note);
+                        stale.extend(old);
+                    }
                 }
                 GridEdit::Command(_) => {}
                 // Taken one by one in `local`, never here.
@@ -474,8 +478,13 @@ impl GridApp<'_> {
                         }
                     }
                     chunk.write(t, &m.uid);
-                    if let (0, Some(j)) = (n, &note) {
-                        t.put_meta(&format!("{}{}", crate::clash::RW, m.uid), j);
+                    if n == 0 {
+                        for (k, j) in &notes {
+                            t.put_meta(k, j);
+                        }
+                        for k in &stale {
+                            t.remove_meta(k);
+                        }
                     }
                 })
                 .map_err(|e| LocalError::Failed(e.to_string()))?;
@@ -693,7 +702,7 @@ impl GridApp<'_> {
         let wb = self.current();
         let name = |i: usize| wb.as_ref().and_then(|w| w.sheet(i)).map(|s| s.name.to_string());
         let m = &mut *self.map;
-        let (told, answers) = m.clash.check(replica, &m.layout, &m.uid, &name);
+        let (told, answers, stale) = m.clash.check(replica, &m.layout, &m.uid, &name);
         m.ranged.extend(told);
         if answers.is_empty() || m.space == 0 {
             return Vec::new();
@@ -701,6 +710,9 @@ impl GridApp<'_> {
         match replica.write(|t| {
             for (k, j) in &answers {
                 t.put_meta(k, j);
+            }
+            for k in &stale {
+                t.remove_meta(k);
             }
         }) {
             Ok(u) => vec![u],
@@ -978,8 +990,14 @@ impl LiveApp<Grid> for GridApp<'_> {
     }
 
     fn received(&mut self, replica: &mut GridDoc, changes: Vec<GridChange>) -> (Vec<GridChange>, Vec<Vec<u8>>) {
+        // A cell someone else wrote again is no longer the formula a mark asked to check.
+        for c in &changes {
+            if let GridChange::Cells { sheet, keys } = c {
+                self.map.clash.written_by_others(*sheet, keys);
+            }
+        }
         let mut out = Vec::new();
-        if changes.iter().any(|c| matches!(c, GridChange::Meta)) {
+        if changes.iter().any(|c| matches!(c, GridChange::Notes)) {
             out = self.check_rewrites(replica);
         }
         for c in &changes {
@@ -1162,12 +1180,21 @@ fn log_writes(m: &mut Mapping, replica: &GridDoc, cells: &[crate::split::CellWri
     }
 }
 
-/// The note a range rewrite leaves (`crate::clash`): the box around the cells it wrote, on the
-/// sheet where it wrote most, and what this replica had seen before writing.
-/// `None` unless `r` is a free run of a range rewrite (`free`: no structural edits).
-fn rewrite_note(m: &mut Mapping, layout: &Layout, replica: &GridDoc, r: &gridcraft_engine::EditReport, free: bool) -> Option<Value> {
+/// The note a range rewrite leaves (`crate::clash`): the command's own range on the sheet where
+/// it wrote most, and what this replica had seen before writing. `None` unless `r` is a free run
+/// of a range rewrite (`free`: no structural edits). `earlier`: notes of this batch not yet
+/// written, so the next number is past them. Also old notes of this window to remove.
+fn rewrite_note(
+    m: &mut Mapping,
+    layout: &Layout,
+    replica: &GridDoc,
+    r: &gridcraft_engine::EditReport,
+    free: bool,
+    earlier: &[crate::clash::Note],
+) -> Option<(crate::clash::Note, Vec<String>)> {
     let verb = crate::clash::verb(&r.command)?;
-    if !free || m.free_run.as_deref() != Some(r.command.as_str()) {
+    let run = m.free_run.as_deref() == Some(r.command.as_str()) || crate::gate::class(&r.command) == crate::gate::Class::Free;
+    if !free || !run {
         return None;
     }
     let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1175,14 +1202,11 @@ fn rewrite_note(m: &mut Mapping, layout: &Layout, replica: &GridDoc, r: &gridcra
         *counts.entry(*i).or_default() += 1;
     }
     let i = counts.into_iter().max_by_key(|(_, n)| *n)?.0;
-    let area = crate::clash::Area::around(layout, i, r.cells.iter().filter(|(s, _)| *s == i).map(|(_, c)| *c))?;
-    let a1 = {
-        let cells: Vec<CellRef> = r.cells.iter().filter(|(s, _)| *s == i).map(|(_, c)| *c).collect();
-        let (r0, c0) = cells.iter().fold((u32::MAX, u32::MAX), |(a, b), c| (a.min(c.row), b.min(c.col)));
-        let (r1, c1) = cells.iter().fold((0, 0), |(a, b), c| (a.max(c.row), b.max(c.col)));
-        RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)).a1()
-    };
-    Some(m.clash.note(&m.uid, verb, &a1, &area, &replica.clocks()))
+    let (areas, a1) = crate::clash::areas_of(layout, r, i)?;
+    let ((key, note), mut old) = m.clash.note(replica, &m.uid, verb, &areas, crate::clash::moves_cells(&r.command), &a1);
+    // A note of this batch is never removed as stale.
+    old.retain(|k| !earlier.iter().any(|(e, _)| e == k));
+    Some(((key, note), old))
 }
 
 /// Notes the entries this peer typed that a delete by `by` took away (it had not seen them).

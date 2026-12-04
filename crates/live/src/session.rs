@@ -613,6 +613,11 @@ impl<H: Hub> GridLive<H> {
         if !self.core.editable() {
             return Err(self.core.not_editable());
         }
+        // Remote changes the engine could not take yet (an undo group was open): the command would
+        // run on an older sheet than the room's, and its writes would claim to have seen them.
+        if !self.map.pending.is_empty() || self.map.restore.is_some() {
+            return Err(crate::app::BUSY_TEXT.to_owned());
+        }
         // Rows or columns this command's own report inserts or deletes would go out unordered:
         // the mapping refuses them while this names it.
         self.map.free_run = Some(id.to_owned());

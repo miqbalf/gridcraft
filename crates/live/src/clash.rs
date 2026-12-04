@@ -3,15 +3,18 @@
 //!
 //! The rewrite and the edit converge cell by cell, but the result can mix them: a value typed
 //! into a row the sort moved stays where it was typed and now sits in another record. So the
-//! rewriting peer writes a note in `meta` (`rw/<uid>`) with the range, by line ids, and how much
-//! of everyone's history it had seen (the yrs state vector). Every other peer checks its own
-//! cell writes against the note: one the rewriting peer had not seen that lies in the range, or
-//! a formula that names the range, was made at the same time. That peer is told, and answers
-//! with a note of its own (`clash/<uid>`) so the rewriting peer is told too.
+//! rewriting peer writes a note in `meta` (`rw/<uid>/<client>/<n>`, one key per rewrite) with the
+//! command's own range, by line ids, and how much of everyone's history it had seen (the yrs
+//! state vector). Every other peer checks its own cell writes against the note: one the
+//! rewriting peer had not seen that lies in the range, or (after a shift or a move) a formula
+//! that names the range, was made at the same time. That peer is told, and answers with a note
+//! of its own (`clash/<uid>/<client>/<n>`) so the rewriting peer is told too. Each window keeps
+//! its newest [`KEEP`] notes and answers in the room and removes older ones.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use gridcraft_core::{CellRef, RangeRef};
+use gridcraft_engine::EditReport;
 use gridcraft_formula::ast::SheetSel;
 use serde_json::{Value as Json, json};
 
@@ -29,6 +32,11 @@ const LOG_MAX: usize = 200_000;
 const LIST_MAX: usize = 256;
 /// The most of this peer's own rewrites remembered for their answers.
 const MINE_MAX: usize = 64;
+/// How many of its own notes, and of its own answers, a window leaves in the room: older ones are
+/// removed as it writes new ones, so the room does not grow with every rewrite.
+const KEEP: usize = 32;
+/// Past this many keys looked at, those the room no longer holds are forgotten.
+const LOOKED_MAX: usize = 1024;
 
 /// What a range rewrite did, as the notices say it, for the commands that rewrite a range.
 #[must_use]
@@ -41,6 +49,80 @@ pub(crate) fn verb(command: &str) -> Option<&'static str> {
         "range.move" => "moved cells in",
         _ => return None,
     })
+}
+
+/// Whether a rewrite changes which cell holds what, so a reference written at the same time can
+/// name the wrong one: shifts and moves. A sort or Remove Duplicates keeps every reference.
+#[must_use]
+pub(crate) fn moves_cells(command: &str) -> bool {
+    matches!(command, "home.insertCells" | "home.deleteCells" | "home.insertCopiedCells" | "range.move")
+}
+
+/// A range parameter: `A1:C8`, or one cell.
+fn param_range(r: &EditReport, key: &str) -> Option<RangeRef> {
+    let t = r.params.get(key)?.as_str()?.trim();
+    RangeRef::parse(t).or_else(|| CellRef::parse(t).map(RangeRef::cell))
+}
+
+/// The box around `cells`.
+fn box_of(cells: impl Iterator<Item = CellRef>) -> Option<RangeRef> {
+    cells.fold(None, |acc: Option<RangeRef>, c| Some(acc.map_or_else(|| RangeRef::cell(c), |b| b.union(&RangeRef::cell(c)))))
+}
+
+/// What a rewrite changed as its user sees it, on sheet `i`: the command's own range (the sort
+/// or Remove Duplicates range; the shifted block down to its last moved cell; a move's source
+/// and target; Text to Columns' source and output), never the formulas elsewhere it rewrote
+/// because they named moved cells. Also the text the notices show. `None` when it wrote nothing
+/// there.
+pub(crate) fn areas_of(layout: &Layout, r: &EditReport, i: usize) -> Option<(Vec<Area>, String)> {
+    let cells: Vec<CellRef> = r.cells.iter().filter(|(s, _)| *s == i).map(|(_, c)| *c).collect();
+    let formula = |wb: &gridcraft_model::Workbook, c: CellRef| wb.sheet(i).and_then(|s| s.cell(c)).is_some_and(|c| c.formula.is_some());
+    // Cells whose content moved, not formulas only rewritten to follow it.
+    let moved = || cells.iter().copied().filter(|c| !(formula(&r.before, *c) && formula(&r.after, *c)));
+    let range = param_range(r, "range");
+    let ranges: Vec<RangeRef> = match r.command.as_str() {
+        "data.sort" | "data.sortAscending" | "data.sortDescending" | "data.removeDuplicates" | "table.removeDuplicates" => {
+            range.or_else(|| box_of(moved())).into_iter().collect()
+        }
+        "data.textToColumns" => match range {
+            Some(src) => {
+                let out = box_of(cells.iter().copied().filter(|c| c.row >= src.start.row && c.row <= src.end.row && c.col >= src.start.col));
+                vec![out.map_or(src, |o| o.union(&src))]
+            }
+            None => box_of(moved()).into_iter().collect(),
+        },
+        "home.insertCells" | "home.deleteCells" => match range {
+            Some(at) => {
+                let across = matches!(r.params.get("shift").and_then(Json::as_str), Some("right" | "left"));
+                let tail = box_of(cells.iter().copied().filter(|c| {
+                    if across {
+                        c.row >= at.start.row && c.row <= at.end.row && c.col >= at.start.col
+                    } else {
+                        c.col >= at.start.col && c.col <= at.end.col && c.row >= at.start.row
+                    }
+                }));
+                vec![tail.map_or(at, |t| t.union(&at))]
+            }
+            None => box_of(moved()).into_iter().collect(),
+        },
+        "range.move" => {
+            let to = r.params.get("to").and_then(Json::as_str).and_then(|t| CellRef::parse(t.trim()));
+            match (range, to) {
+                (Some(src), Some(to)) => {
+                    let end = CellRef::new(to.row.saturating_add(src.height() - 1), to.col.saturating_add(src.width() - 1));
+                    vec![src, RangeRef::new(to, end)]
+                }
+                _ => box_of(moved()).into_iter().collect(),
+            }
+        }
+        _ => box_of(moved()).into_iter().collect(),
+    };
+    let areas: Vec<Area> = ranges.iter().filter_map(|g| Area::around(layout, i, [g.start, g.end].into_iter())).collect();
+    if areas.is_empty() {
+        return None;
+    }
+    let text = ranges.iter().map(RangeRef::a1).collect::<Vec<_>>().join(" and ");
+    Some((areas, text))
 }
 
 /// Where one of this peer's writes went: the keys, or for a large write the box around them.
@@ -112,24 +194,38 @@ impl Area {
 /// A notice for the user: the other person's uid and the rest of the sentence after their name.
 pub(crate) type Told = (String, String);
 
+/// What a rewrite leaves for the others: the `meta` key and the note.
+pub(crate) type Note = (String, Json);
+
 /// What this peer keeps for the check.
 #[derive(Debug, Default)]
 pub(crate) struct Clashes {
     log: VecDeque<Written>,
     logged: usize,
-    /// Notes already looked at: key to the note's number.
-    seen: HashMap<String, u64>,
-    /// This peer's last rewrite and answer numbers.
+    /// Note and answer keys already looked at. Every key names one note or answer (author, yrs
+    /// client, number), so a key looked at never needs looking at again.
+    looked: HashSet<String>,
+    /// This peer's last rewrite and answer numbers (per client: see [`next`](Self::next)).
     rewrites: u64,
     answers: u64,
-    /// This peer's own rewrites by number: the verb and the range as the notice names it.
-    mine: BTreeMap<u64, (String, String)>,
+    /// This peer's own rewrites by note key: the verb and the range as the notice names it.
+    mine: BTreeMap<String, (String, String)>,
     /// Cells with a formula written at the same time as a rewrite of the cells it names: (sheet,
-    /// cell key). Shown with a marker until the formula is written again.
+    /// cell key). Shown with a marker until anyone writes the cell again.
     pub flagged: BTreeSet<(Id, String)>,
     /// Ranges told about lately, per author: the per-cell "also changed" notices inside them are
     /// left out (one notice for the range is enough).
     pub told: Vec<(String, Id, RangeRef)>,
+}
+
+/// The key of note or answer `n` by `uid` from yrs client `client`.
+fn key_of(prefix: &str, uid: &str, client: &str, n: u64) -> String {
+    format!("{prefix}{uid}/{client}/{n}")
+}
+
+/// The number at the end of a key.
+fn n_of(key: &str) -> u64 {
+    key.rsplit('/').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
 impl Clashes {
@@ -138,6 +234,10 @@ impl Clashes {
     pub(crate) fn wrote(&mut self, client: &str, clock: u32, sheet: Id, keys: Vec<String>, layout: &Layout) {
         if keys.is_empty() {
             return;
+        }
+        // Writing a cell again clears its marker (see `flagged`).
+        for key in &keys {
+            self.flagged.remove(&(sheet, key.clone()));
         }
         let keys = if keys.len() > LIST_MAX {
             let slots: Vec<(Id, Id)> = keys.iter().filter_map(|k| parse_cell_key(k)).collect();
@@ -162,54 +262,82 @@ impl Clashes {
                 Keys::Box(..) => 1,
             };
         }
-        // Writing a cell again clears its marker (see `flagged`).
-        if let Some(Written { keys: Keys::List(k), sheet, .. }) = self.log.back() {
-            for key in k {
-                self.flagged.remove(&(*sheet, key.clone()));
-            }
+    }
+
+    /// Another peer wrote these cells: a mark on them is out of date.
+    pub(crate) fn written_by_others(&mut self, sheet: Id, keys: &[String]) {
+        for key in keys {
+            self.flagged.remove(&(sheet, key.clone()));
         }
     }
 
-    /// The note to write with a rewrite of `area` by `uid`, `seen` being the replica's state
-    /// vector before it.
-    pub(crate) fn note(&mut self, uid: &str, verb: &str, a1: &str, area: &Area, seen: &BTreeMap<String, u32>) -> Json {
-        self.rewrites += 1;
-        self.mine.insert(self.rewrites, (verb.to_owned(), a1.to_owned()));
+    /// The next number for a note or answer by (`uid`, `client`): one past this window's last and
+    /// past any the room already holds under that pair (a window reopened on the same client
+    /// starts its count again).
+    fn next(doc: &GridDoc, prefix: &str, uid: &str, client: &str, last: u64) -> u64 {
+        let mine = format!("{prefix}{uid}/{client}/");
+        let held = doc.meta_entries(&mine).iter().map(|(k, _)| n_of(k)).max().unwrap_or(0);
+        last.max(held) + 1
+    }
+
+    /// The note to write with a rewrite of `areas` by `uid`, `seen` being the replica's state
+    /// vector before it; `formulas`: whether a formula naming the areas is to be checked (a
+    /// shift or a move changes what cells hold, so a reference written at the same time may
+    /// name the wrong one). Also the keys of this peer's old notes to remove.
+    pub(crate) fn note(&mut self, doc: &GridDoc, uid: &str, verb: &str, areas: &[Area], formulas: bool, a1: &str) -> (Note, Vec<String>) {
+        let client = doc.client_text();
+        self.rewrites = Self::next(doc, RW, uid, &client, self.rewrites);
+        let key = key_of(RW, uid, &client, self.rewrites);
+        self.mine.insert(key.clone(), (verb.to_owned(), a1.to_owned()));
         while self.mine.len() > MINE_MAX {
             self.mine.pop_first();
         }
-        let sv: serde_json::Map<String, Json> = seen.iter().map(|(c, n)| (c.clone(), Json::from(n.to_string()))).collect();
-        json!({"n": self.rewrites.to_string(), "by": uid, "verb": verb, "a1": a1, "at": area.to_json(), "sv": sv})
+        let sv: serde_json::Map<String, Json> = doc.clocks().iter().map(|(c, n)| (c.clone(), Json::from(n.to_string()))).collect();
+        let at: Vec<Json> = areas.iter().map(Area::to_json).collect();
+        let note = json!({"by": uid, "client": client, "verb": verb, "a1": a1, "at": at, "f": formulas, "sv": sv});
+        ((key, note), Self::stale_after(doc, RW, uid, &client, 1))
     }
 
-    /// Looks at the notes in `doc` this peer has not looked at yet. Returns what to tell the user
-    /// and the answers to write (key, JSON).
+    /// Looks at the notes and answers in `doc` this peer has not looked at yet. Returns what to
+    /// tell the user, the answers to write (key, JSON) and old answers of this peer to remove.
     pub(crate) fn check(
         &mut self,
         doc: &GridDoc,
         layout: &Layout,
         uid: &str,
         sheet_name: &dyn Fn(usize) -> Option<String>,
-    ) -> (Vec<Told>, Vec<(String, Json)>) {
+    ) -> (Vec<Told>, Vec<Note>, Vec<String>) {
         let (mut told, mut answers) = (Vec::new(), Vec::new());
-        for (key, note) in doc.meta_entries(RW) {
-            let n = num(note.get("n"));
-            if self.seen.get(&key).is_some_and(|s| *s >= n) {
+        let client = doc.client_text();
+        let notes = doc.meta_entries(RW);
+        for (key, note) in &notes {
+            if !self.looked.insert(key.clone()) {
                 continue;
             }
-            self.seen.insert(key.clone(), n);
             let by = note.get("by").and_then(Json::as_str).unwrap_or_default().to_owned();
-            if by.is_empty() || by == uid {
+            // This window's own notes; another window of the same person is someone else.
+            if by.is_empty() || (by == uid && note.get("client").and_then(Json::as_str) == Some(client.as_str())) {
                 continue;
             }
-            let (Some(area), Some(seen)) = (note.get("at").and_then(Area::of_json), note.get("sv").and_then(Json::as_object)) else { continue };
-            let Some((i, range)) = area.now(layout) else { continue };
+            let Some(seen) = note.get("sv").and_then(Json::as_object) else { continue };
+            let areas: Vec<(Area, usize, RangeRef)> = note
+                .get("at")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Area::of_json)
+                .filter_map(|a| a.now(layout).map(|(i, r)| (a, i, r)))
+                .collect();
+            if areas.is_empty() {
+                continue;
+            }
             let verb = note.get("verb").and_then(Json::as_str).unwrap_or("changed");
-            let a1 = note.get("a1").and_then(Json::as_str).map_or_else(|| range.a1(), str::to_owned);
-            let (inside, formulas) = self.hits(doc, layout, &area, i, range, seen, uid, sheet_name);
+            let a1 = note.get("a1").and_then(Json::as_str).map_or_else(|| areas[0].2.a1(), str::to_owned);
+            let check_formulas = note.get("f").and_then(Json::as_bool) == Some(true);
+            let (inside, formulas) = self.hits(doc, layout, &areas, seen, check_formulas, uid, sheet_name);
             if inside {
                 told.push((by.clone(), format!("{verb} {a1} while you were editing it; check your changes.")));
-                self.told.push((by.clone(), area.sheet, range));
+                self.told.extend(areas.iter().map(|(a, _, r)| (by.clone(), a.sheet, *r)));
             }
             if !formulas.is_empty() {
                 told.push((
@@ -218,23 +346,24 @@ impl Clashes {
                 ));
             }
             if inside || !formulas.is_empty() {
-                self.answers += 1;
+                self.answers = Self::next(doc, CLASH, uid, &client, self.answers);
                 let f: Vec<Json> = formulas.iter().map(|(s, k)| json!([s.text(), k])).collect();
-                answers.push((format!("{CLASH}{uid}"), json!({"n": self.answers.to_string(), "to": by, "rw": n.to_string(), "in": inside, "f": f})));
+                let answer = key_of(CLASH, uid, &client, self.answers);
+                self.looked.insert(answer.clone());
+                answers.push((answer, json!({"by": uid, "to": by, "rw": key, "in": inside, "f": f})));
                 self.flagged.extend(formulas);
             }
         }
-        for (key, answer) in doc.meta_entries(CLASH) {
-            let n = num(answer.get("n"));
-            if self.seen.get(&key).is_some_and(|s| *s >= n) {
+        let answered = doc.meta_entries(CLASH);
+        for (key, answer) in &answered {
+            if !self.looked.insert(key.clone()) {
                 continue;
             }
-            self.seen.insert(key.clone(), n);
-            let who = key.trim_start_matches(CLASH).to_owned();
-            if answer.get("to").and_then(Json::as_str) != Some(uid) || who == uid {
+            let who = answer.get("by").and_then(Json::as_str).unwrap_or_default().to_owned();
+            if answer.get("to").and_then(Json::as_str) != Some(uid) || who.is_empty() {
                 continue;
             }
-            let Some((verb, a1)) = Some(num(answer.get("rw"))).and_then(|rw| self.mine.get(&rw)).cloned() else { continue };
+            let Some((verb, a1)) = answer.get("rw").and_then(Json::as_str).and_then(|rw| self.mine.get(rw)).cloned() else { continue };
             let what = verb.strip_suffix(" in").map_or_else(|| format!("{verb} it"), |v| format!("{v} in it"));
             if answer.get("in").and_then(Json::as_bool) == Some(true) {
                 told.push((who.clone(), format!("was editing {a1} while you {what}; check your changes.")));
@@ -254,25 +383,39 @@ impl Clashes {
                 self.flagged.extend(formulas);
             }
         }
-        (told, answers)
+        // Keys the room no longer holds (pruned) need not be remembered.
+        if self.looked.len() > LOOKED_MAX {
+            let held: HashSet<&String> = notes.iter().chain(answered.iter()).map(|(k, _)| k).collect();
+            self.looked.retain(|k| held.contains(k));
+        }
+        let stale = if answers.is_empty() { Vec::new() } else { Self::stale_after(doc, CLASH, uid, &client, answers.len()) };
+        (told, answers, stale)
     }
 
-    /// Whether one of this peer's writes the note's author had not seen lies in the range, and
-    /// the formula cells among them that name it.
+    /// This pair's notes or answers to remove once `adding` more are written, keeping the newest
+    /// [`KEEP`].
+    fn stale_after(doc: &GridDoc, prefix: &str, uid: &str, client: &str, adding: usize) -> Vec<String> {
+        let mut keys: Vec<(u64, String)> = doc.meta_entries(&format!("{prefix}{uid}/{client}/")).into_iter().map(|(k, _)| (n_of(&k), k)).collect();
+        keys.sort_unstable();
+        let n = (keys.len() + adding).saturating_sub(KEEP);
+        keys.into_iter().take(n).map(|(_, k)| k).collect()
+    }
+
+    /// Whether one of this peer's writes the note's author had not seen lies in one of the
+    /// areas, and (when `check_formulas`) the formula cells among them that name one.
     #[allow(clippy::too_many_arguments)]
     fn hits(
         &self,
         doc: &GridDoc,
         layout: &Layout,
-        area: &Area,
-        i: usize,
-        range: RangeRef,
+        areas: &[(Area, usize, RangeRef)],
         seen: &serde_json::Map<String, Json>,
+        check_formulas: bool,
         uid: &str,
         sheet_name: &dyn Fn(usize) -> Option<String>,
     ) -> (bool, BTreeSet<(Id, String)>) {
         let (mut inside, mut formulas) = (false, BTreeSet::new());
-        let name = sheet_name(i);
+        let names: Vec<Option<String>> = areas.iter().map(|(_, i, _)| sheet_name(*i)).collect();
         for w in &self.log {
             let had = num(seen.get(&w.client));
             if u64::from(w.clock) <= had {
@@ -281,29 +424,32 @@ impl Clashes {
             let Some(wi) = layout.sheet_index(w.sheet) else { continue };
             match &w.keys {
                 Keys::Box(a, b) => {
-                    let corners = (layout.cell_at(wi, a.0, a.1), layout.cell_at(wi, b.0, b.1));
-                    if let (true, (Some(a), Some(b))) = (w.sheet == area.sheet, corners) {
-                        inside |= RangeRef::new(a, b).intersects(&range);
+                    if let (Some(a), Some(b)) = (layout.cell_at(wi, a.0, a.1), layout.cell_at(wi, b.0, b.1)) {
+                        let wrote = RangeRef::new(a, b);
+                        inside |= areas.iter().any(|(area, _, r)| area.sheet == w.sheet && wrote.intersects(r));
                     }
                 }
                 Keys::List(keys) => {
                     for key in keys {
                         let Some(at) = parse_cell_key(key).and_then(|(r, c)| layout.cell_at(wi, r, c)) else { continue };
-                        if w.sheet == area.sheet && range.contains(at) {
-                            inside = true;
+                        inside |= areas.iter().any(|(area, _, r)| area.sheet == w.sheet && r.contains(at));
+                        if !check_formulas {
+                            continue;
                         }
                         let Entry::Set(c) = doc.cell(w.sheet, key) else { continue };
                         let Some(f) = c.f.as_deref().filter(|_| c.u.as_deref() == Some(uid)) else { continue };
                         let Ok(e) = gridcraft_formula::ids::parse_ids(f, w.sheet.0, layout) else { continue };
-                        let names = e.references().iter().any(|r| {
-                            let same = match &r.sheet {
-                                SheetSel::Current => wi == i,
-                                SheetSel::Named(n) => name.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(n)),
-                                SheetSel::Span(..) => true,
-                            };
-                            same && r.range().intersects(&range)
+                        let named = e.references().iter().any(|r| {
+                            areas.iter().zip(&names).any(|((_, i, range), name)| {
+                                let same = match &r.sheet {
+                                    SheetSel::Current => wi == *i,
+                                    SheetSel::Named(n) => name.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(n)),
+                                    SheetSel::Span(..) => true,
+                                };
+                                same && r.range().intersects(range)
+                            })
                         });
-                        if names {
+                        if named {
                             formulas.insert((w.sheet, key.clone()));
                         }
                     }

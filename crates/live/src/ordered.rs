@@ -70,28 +70,24 @@ pub(crate) struct Pending {
     pub clip: Option<Clip>,
 }
 
-/// Which copy an Insert Copied Cells waits with: the copy's snapshot, sheet and range.
+/// The copy an Insert Copied Cells waits with, whole: what was copied is inserted from it even
+/// when copy mode ended while it waited (another editor's row or column change ends it).
 #[derive(Clone)]
-pub(crate) struct Clip {
-    wb: Arc<gridcraft_model::Workbook>,
-    sheet: usize,
-    selected: RangeRef,
-    doc: u64,
-}
+pub(crate) struct Clip(gridcraft_engine::Clipboard);
 
 impl std::fmt::Debug for Clip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Clip({} {} of {})", self.sheet, self.selected.a1(), self.doc)
+        write!(f, "Clip({} {} of {})", self.0.sheet, self.0.selected.a1(), self.0.doc_uid)
     }
 }
 
 impl Clip {
     fn of(c: &gridcraft_engine::Clipboard) -> Clip {
-        Clip { wb: c.wb.clone(), sheet: c.sheet, selected: c.selected, doc: c.doc_uid }
+        Clip(c.clone())
     }
 
     fn is(&self, c: &gridcraft_engine::Clipboard) -> bool {
-        Arc::ptr_eq(&self.wb, &c.wb) && self.sheet == c.sheet && self.selected == c.selected && self.doc == c.doc_uid
+        Arc::ptr_eq(&self.0.wb, &c.wb) && self.0.sheet == c.sheet && self.0.selected == c.selected && self.0.doc_uid == c.doc_uid
     }
 }
 
@@ -101,13 +97,18 @@ pub const CLIPBOARD_CHANGED_TEXT: &str = "You copied something else while your I
 pub const CUT_LINES_TEXT: &str =
     "Inserting cut rows or columns is not shared yet while editing live. Copy them and insert the copy, then delete the originals.";
 
-/// Whether the copy an Insert Copied Cells waited with is still what is copied. `Err` is the text
-/// for the user.
-pub(crate) fn clipboard_kept(p: &Pending, session: &Session) -> Result<(), String> {
-    match &p.clip {
-        None => Ok(()),
-        Some(clip) if session.clipboard.as_ref().is_some_and(|c| clip.is(c)) => Ok(()),
-        Some(_) => Err(CLIPBOARD_CHANGED_TEXT.to_owned()),
+/// Puts back the copy an Insert Copied Cells waited with when copy mode ended while it waited
+/// (it was not the user who ended it: another editor changed rows or columns). `Err` is the text
+/// for the user when they copied something else meanwhile.
+pub(crate) fn clipboard_kept(p: &Pending, session: &mut Session) -> Result<(), String> {
+    match (&p.clip, &session.clipboard) {
+        (None, _) => Ok(()),
+        (Some(clip), Some(c)) if clip.is(c) => Ok(()),
+        (Some(clip), None) => {
+            session.clipboard = Some(clip.0.clone());
+            Ok(())
+        }
+        (Some(_), Some(_)) => Err(CLIPBOARD_CHANGED_TEXT.to_owned()),
     }
 }
 

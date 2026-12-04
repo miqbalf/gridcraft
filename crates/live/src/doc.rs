@@ -129,7 +129,10 @@ pub enum GridChange {
     Styles {
         keys: Vec<String>,
     },
+    /// The room's base, seed or recalculation epoch.
     Meta,
+    /// A range rewrite's note or an answer to one (`crate::clash`): nothing to recalculate.
+    Notes,
 }
 
 /// A change the observers saw, before it is grouped.
@@ -143,6 +146,7 @@ enum Seen {
     },
     Styles(Vec<String>),
     Meta,
+    Notes,
 }
 
 #[derive(Clone)]
@@ -212,7 +216,19 @@ impl GridDoc {
             push_seen(&sink, vec![Seen::Styles(keys.into_iter().collect())]);
         });
         let sink = Arc::clone(&seen);
-        roots.meta.observe_deep(OBSERVER, move |_, _| push_seen(&sink, vec![Seen::Meta]));
+        roots.meta.observe_deep(OBSERVER, move |txn, events| {
+            let keys: BTreeSet<String> = events.iter().flat_map(|e| event_keys(txn, e)).collect();
+            let note = |k: &String| k.starts_with(crate::clash::RW) || k.starts_with(crate::clash::CLASH);
+            let mut found = Vec::new();
+            // Only the base, the seed and the epoch matter to the workbook.
+            if keys.is_empty() || keys.iter().any(|k| !note(k)) {
+                found.push(Seen::Meta);
+            }
+            if keys.iter().any(note) {
+                found.push(Seen::Notes);
+            }
+            push_seen(&sink, found);
+        });
         // No undo scope: every write is untracked (Ruling R3).
         let mut y = YReplica::assemble(doc, client, |_, _| {});
         y.set_untracked(true);
@@ -477,7 +493,7 @@ impl GridDoc {
         // Grouped by sheet and part, in a fixed order.
         let mut parts: BTreeMap<(u8, Id, String), BTreeSet<String>> = BTreeMap::new();
         let mut styles = BTreeSet::new();
-        let mut meta = false;
+        let (mut meta, mut notes) = (false, false);
         for s in seen {
             match s {
                 Seen::Sheet { sheet, part, keys } => {
@@ -486,6 +502,7 @@ impl GridDoc {
                 }
                 Seen::Styles(keys) => styles.extend(keys),
                 Seen::Meta => meta = true,
+                Seen::Notes => notes = true,
             }
         }
         let mut axes = BTreeSet::new();
@@ -514,6 +531,9 @@ impl GridDoc {
         }
         if meta {
             out.push(GridChange::Meta);
+        }
+        if notes {
+            out.push(GridChange::Notes);
         }
         out
     }
@@ -809,6 +829,11 @@ impl GridTxn<'_> {
     /// Write a meta entry (a range rewrite's note, see `crate::clash`).
     pub fn put_meta(&mut self, key: &str, v: &Value) {
         self.roots.meta.insert(&mut self.txn, key, to_any(v));
+    }
+
+    /// Remove a meta entry (an old note).
+    pub fn remove_meta(&mut self, key: &str) {
+        self.roots.meta.remove(&mut self.txn, key);
     }
 
     /// Count the recalculation epoch up by one, naming `by`.

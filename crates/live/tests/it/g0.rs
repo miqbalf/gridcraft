@@ -3,6 +3,7 @@
 //! run by one peer while another edits at the same time; the peers must agree, agree with the
 //! base plus the room's state, and the workbook saved from that state must read back the same.
 
+use craft_live::Access;
 use gridcraft_core::Value;
 use gridcraft_engine::{DocState, Session, Trust, io};
 use gridcraft_live::{NOT_YET_TEXT, Ran, volatile_for, workbook_from_state};
@@ -557,7 +558,7 @@ fn a_formula_typed_while_the_cells_it_names_shift_is_flagged() {
                     // Writing the formula again (checked) takes the mark away.
                     room.run(typist, "cell.set", json!({"cell": "E1", "input": "=A6*2"})).unwrap();
                     room.settle();
-                    assert!(!flagged(&room, typist), "{what}: the mark goes once the formula is written again");
+                    assert!(!flagged(&room, typist) && !flagged(&room, rewriter), "{what}: the mark goes on both once the formula is written again");
                 }
                 Order::TypedSeen | Order::RewriteSeen => {
                     assert!(!flagged(&room, 0) && !flagged(&room, 1), "{what}: nothing raced, nothing marked");
@@ -649,4 +650,162 @@ fn a_sort_of_fifty_thousand_rows_is_shared() {
     assert_eq!(value(&room, 1, "A1"), Value::Number(f64::from(ROWS - 1)));
     assert_eq!(value(&room, 1, "B1"), Value::Text(format!("row {}", ROWS - 1).into()));
     assert_converged(&room, "a 50,000-row sort");
+}
+
+/// Peer `i`'s notices that start with `who` and contain `what`.
+fn count(room: &Room, i: usize, who: &str, what: &str) -> usize {
+    room.notices_of(i).iter().filter(|n| n.starts_with(who) && n.contains(what)).count()
+}
+
+/// A plain clear (not a range rewrite) racing a value typed into the same cell: whichever wins,
+/// the other person gets the per-cell "also changed" notice. This is the cleared-content path
+/// alone: no range note is written for a clear.
+#[test]
+fn a_clear_racing_a_typed_value_tells_whoever_lost() {
+    for (clearer, typist) in [(0, 1), (1, 0)] {
+        for clear_first in [true, false] {
+            let mut room = Room::new(2);
+            let what = format!("peer {clearer} clears B2, peer {typist} types there, clear first {clear_first}");
+            let typed = json!({"cell": "B2", "input": "typed"});
+            let clear = json!({"range": "B2"});
+            if clear_first {
+                room.run(clearer, "edit.clearContents", clear).unwrap();
+                room.run(typist, "cell.set", typed).unwrap();
+            } else {
+                room.run(typist, "cell.set", typed).unwrap();
+                room.run(clearer, "edit.clearContents", clear).unwrap();
+            }
+            room.settle();
+            assert_converged(&room, &what);
+            let (c, t) = (crate::support::NAMES[clearer], crate::support::NAMES[typist]);
+            let kept = value(&room, 0, "B2") == Value::Text("typed".into());
+            if kept {
+                assert_eq!(count(&room, clearer, t, "also changed B2"), 1, "{what}: the clearer is told: {:?}", room.notices_of(clearer));
+                assert_eq!(count(&room, typist, c, "also changed"), 0, "{what}: {:?}", room.notices_of(typist));
+            } else {
+                assert_eq!(value(&room, 0, "B2"), Value::Empty, "{what}");
+                assert_eq!(count(&room, typist, c, "also changed B2"), 1, "{what}: the typist is told: {:?}", room.notices_of(typist));
+                assert_eq!(count(&room, clearer, t, "also changed"), 0, "{what}: {:?}", room.notices_of(clearer));
+            }
+            assert!(room.notices_of(0).iter().chain(room.notices_of(1)).all(|n| !n.contains("while you")), "{what}: no range notice");
+        }
+    }
+}
+
+#[test]
+fn two_rewrites_before_the_other_peer_catches_up_are_both_checked() {
+    let bytes = base_with(&[("cell.set", json!({"cell": "E1", "input": "a,b"}))]);
+    let mut room = Room::with(2, bytes, None);
+    room.run(1, "cell.set", json!({"cell": "C5", "input": "bob"})).unwrap();
+    room.run(0, "data.sortDescending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+    room.run(0, "data.textToColumns", json!({"range": "E1", "delimiters": [","]})).unwrap();
+    room.settle();
+    assert_converged(&room, "two rewrites");
+    assert_eq!(count(&room, 1, "Alice", "sorted A1:C8 while you were editing it"), 1, "{:?}", room.notices_of(1));
+    assert_eq!(count(&room, 0, "Bob", "was editing A1:C8 while you sorted it"), 1, "{:?}", room.notices_of(0));
+    assert_eq!(count(&room, 1, "Alice", "split text"), 0, "{:?}", room.notices_of(1));
+}
+
+#[test]
+fn one_flush_with_two_rewrites_leaves_two_notes() {
+    let bytes = base_with(&[("cell.set", json!({"cell": "E1", "input": "a,b"}))]);
+    let mut room = Room::with(2, bytes, None);
+    room.run(1, "cell.set", json!({"cell": "C5", "input": "bob"})).unwrap();
+    room.run(1, "cell.set", json!({"cell": "F1", "input": "bob too"})).unwrap();
+    // Run on the engine directly: both reports go out in one flush at the next pump.
+    let p = &mut room.peers[0];
+    p.session.execute("data.sortDescending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+    p.session.execute("data.textToColumns", json!({"range": "E1", "delimiters": [","]})).unwrap();
+    room.settle();
+    assert_converged(&room, "one flush");
+    assert_eq!(count(&room, 1, "Alice", "sorted A1:C8 while you were editing it"), 1, "{:?}", room.notices_of(1));
+    assert_eq!(count(&room, 1, "Alice", "split text to columns in E1:F1 while you were editing it"), 1, "{:?}", room.notices_of(1));
+    assert_eq!(count(&room, 0, "Bob", "was editing"), 2, "{:?}", room.notices_of(0));
+}
+
+#[test]
+fn three_peers_each_answer_and_each_rewriter_is_told() {
+    // Two typists in one sort's range.
+    let mut room = Room::new(3);
+    room.run(1, "cell.set", json!({"cell": "C5", "input": "bob"})).unwrap();
+    room.run(2, "cell.set", json!({"cell": "C6", "input": "carol"})).unwrap();
+    room.run(0, "data.sortDescending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+    room.settle();
+    assert_converged(&room, "two typists");
+    assert_eq!(count(&room, 0, "Bob", "was editing A1:C8"), 1, "{:?}", room.notices_of(0));
+    assert_eq!(count(&room, 0, "Carol", "was editing A1:C8"), 1, "{:?}", room.notices_of(0));
+    // One typist in two rewriters' ranges: one check, two answers.
+    let bytes = base_with(&[("cell.set", json!({"cell": "E1", "input": "a,b"}))]);
+    let mut room = Room::with(3, bytes, None);
+    room.run(1, "cell.set", json!({"cell": "C5", "input": "bob"})).unwrap();
+    room.run(1, "cell.set", json!({"cell": "F1", "input": "bob too"})).unwrap();
+    room.run(0, "data.sortDescending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+    room.run(2, "data.textToColumns", json!({"range": "E1", "delimiters": [","]})).unwrap();
+    room.settle();
+    assert_converged(&room, "two rewriters");
+    assert_eq!(count(&room, 0, "Bob", "was editing A1:C8"), 1, "{:?}", room.notices_of(0));
+    assert_eq!(count(&room, 2, "Bob", "was editing E1:F1"), 1, "{:?}", room.notices_of(2));
+}
+
+#[test]
+fn a_rewriter_who_reopens_the_file_is_still_checked() {
+    let mut room = Room::new(2);
+    room.run(1, "cell.set", json!({"cell": "C5", "input": "bob"})).unwrap();
+    room.run(0, "data.sortDescending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+    room.settle();
+    assert_eq!(count(&room, 1, "Alice", "sorted A1:C8"), 1, "{:?}", room.notices_of(1));
+    // Alice opens the file again: a new window, the same user.
+    let alice = room.join("Alice", Access::Edit, None);
+    room.settle();
+    room.run(1, "cell.set", json!({"cell": "C4", "input": "bob again"})).unwrap();
+    room.run(alice, "data.sortAscending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+    room.settle();
+    assert_converged(&room, "after the rejoin");
+    assert_eq!(count(&room, 1, "Alice", "sorted A1:C8"), 2, "the second note is not taken as seen: {:?}", room.notices_of(1));
+    assert_eq!(count(&room, alice, "Bob", "was editing A1:C8"), 1, "{:?}", room.notices_of(alice));
+}
+
+#[test]
+fn an_edit_outside_the_shifted_cells_is_not_a_clash() {
+    for (rewriter, typist) in [(0, 1), (1, 0)] {
+        let mut room = Room::new(2);
+        // B1 is =SUM(A1:A8): the shift rewrites it, but B5 and D1 are not in what moved (A3:A9).
+        room.run(typist, "cell.set", json!({"cell": "B5", "input": "elsewhere"})).unwrap();
+        room.run(typist, "cell.set", json!({"cell": "D1", "input": "=B5"})).unwrap();
+        room.run(rewriter, "home.insertCells", json!({"range": "A3", "shift": "down"})).unwrap();
+        room.settle();
+        assert_converged(&room, "shift");
+        for i in 0..2 {
+            assert!(room.notices_of(i).iter().all(|n| !n.contains("while you")), "peer {i}: {:?}", room.notices_of(i));
+            assert!(room.peers[i].live.marked_cells().is_empty(), "peer {i}");
+        }
+    }
+}
+
+#[test]
+fn a_sort_does_not_flag_formulas_that_name_its_range() {
+    let mut room = Room::new(2);
+    room.run(1, "cell.set", json!({"cell": "E1", "input": "=A5*2"})).unwrap();
+    room.run(0, "data.sortDescending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+    room.settle();
+    assert_converged(&room, "sort");
+    for i in 0..2 {
+        assert!(room.notices_of(i).iter().all(|n| !n.contains("formula")), "peer {i}: {:?}", room.notices_of(i));
+        assert!(room.peers[i].live.marked_cells().is_empty(), "peer {i}");
+    }
+}
+
+#[test]
+fn whole_row_insert_copied_cells_runs_from_its_copy_after_waiting_for_the_lock() {
+    let mut room = Room::new(2);
+    // Bob takes the lock first; his row insert ends Alice's copy mode while she waits.
+    assert_eq!(room.run(1, "home.insertRows", json!({"rows": "10:10"})), Ok(Ran::Queued));
+    room.run(0, "edit.copy", json!({"range": "2:3"})).unwrap();
+    assert_eq!(room.run(0, "home.insertCopiedCells", json!({"at": "A6"})), Ok(Ran::Queued));
+    room.settle();
+    assert_converged(&room, "insert copied rows after a wait");
+    assert!(room.notices_of(0).iter().all(|n| n != gridcraft_live::ordered::CLIPBOARD_CHANGED_TEXT), "{:?}", room.notices_of(0));
+    assert_eq!(value(&room, 1, "A6"), Value::Number(2.0));
+    assert_eq!(value(&room, 1, "A7"), Value::Number(3.0));
+    assert_eq!(value(&room, 1, "A8"), Value::Number(6.0), "the rows below moved down");
 }
