@@ -288,11 +288,15 @@ impl Room {
         p.live.run(&mut p.session, id, params)
     }
 
-    /// Puts peer `i`'s selection on one cell.
+    /// Puts peer `i`'s selection on one cell, or a range (`A1:C8`).
     pub fn select(&mut self, i: usize, cell: &str) {
         let p = &mut self.peers[i];
         let uid = p.session.active().map(|d| d.uid).unwrap();
-        p.session.set_selection_quiet(uid, gridcraft_engine::Selection::at(a1(cell))).unwrap();
+        let sel = match RangeRef::parse(cell).filter(|_| cell.contains(':')) {
+            Some(r) => gridcraft_engine::Selection::range(r),
+            None => gridcraft_engine::Selection::at(a1(cell)),
+        };
+        p.session.set_selection_quiet(uid, sel).unwrap();
     }
 
     pub fn wb(&self, i: usize) -> &Workbook {

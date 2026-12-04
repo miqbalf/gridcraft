@@ -324,6 +324,11 @@ impl<H: Hub> GridLive<H> {
             self.map.recent.clear();
         }
         let cut = session.clipboard.as_ref().is_some_and(|c| c.cut && c.doc_uid == self.map.doc);
+        let copying = session.clipboard.as_ref().is_some_and(|c| c.doc_uid == self.map.doc);
+        if session.clipboard.is_some() {
+            // Copied (again) since: an earlier end of copy mode is no longer what it holds.
+            self.map.copy_ended = false;
+        }
         let peers = {
             let mut app = GridApp { session, map: &mut self.map };
             self.core.pump(&mut app)
@@ -345,6 +350,11 @@ impl<H: Hub> GridLive<H> {
         // this window's own ordered run, whose insert or delete ends cut mode as any local one does.
         if cut && !session.clipboard.as_ref().is_some_and(|c| c.cut && c.doc_uid == self.map.doc) {
             tell_cut_cancelled(&mut self.map.notices);
+        }
+        // Copy mode ended by those changes, not by the user: a waiting Insert Copied Cells
+        // still runs from its copy.
+        if copying && session.clipboard.is_none() {
+            self.map.copy_ended = true;
         }
         self.drive_ordered(session);
         let now = self.now();
@@ -616,6 +626,9 @@ impl<H: Hub> GridLive<H> {
         // Rows or columns this command's own report inserts or deletes would go out unordered:
         // the mapping refuses them while this names it.
         self.map.free_run = Some(id.to_owned());
+        // The UI names no `range` (the engine takes the selection or the current region): the
+        // range a rewrite acts on is resolved now, before it runs, for the note it leaves.
+        self.map.free_range = if params.get("range").is_none() { gridcraft_engine::cmd::data::acted_range(session, id, &params) } else { None };
         let done = session.execute(id, params);
         if done.is_ok() {
             if id == "formulas.calculateNow" {
@@ -624,6 +637,7 @@ impl<H: Hub> GridLive<H> {
             self.flush(session);
         }
         self.map.free_run = None;
+        self.map.free_range = None;
         Ok(Ran::Done(done.map_err(|e| e.to_string())?))
     }
 
@@ -643,6 +657,14 @@ impl<H: Hub> GridLive<H> {
     #[doc(hidden)]
     pub fn set_cells_max(&mut self, n: usize) {
         self.map.cells_max = n;
+    }
+
+    /// How many range-rewrite notes and answers the room holds (`crate::clash`). For tests only.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn notes_held(&self) -> (usize, usize) {
+        self.core.live().doc().map_or((0, 0), |d| (d.meta_entries(crate::clash::RW).len(), d.meta_entries(crate::clash::CLASH).len()))
     }
 
     /// Cells holding a formula written while a range it names was rewritten by someone else
@@ -871,7 +893,7 @@ impl<H: Hub> GridLive<H> {
             self.core.queue().push(GridEdit::Undelete { sheet, axis, ids });
             self.flush(session);
         } else {
-            match crate::ordered::clipboard_kept(&p, session).and_then(|()| resolve(&p, &self.map.layout)) {
+            match crate::ordered::clipboard_kept(&p, session, &self.map.layout, self.map.copy_ended).and_then(|()| resolve(&p, &self.map.layout)) {
                 Err(text) => self.map.notices.push(text),
                 Ok(params) => match session.execute(&p.command, params) {
                     Ok(_) => self.flush(session),

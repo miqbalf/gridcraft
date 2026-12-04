@@ -95,6 +95,11 @@ pub(crate) struct Mapping {
     /// The free command being run and flushed: its own report may not insert or delete rows or
     /// columns, which only the structure lock orders.
     pub free_run: Option<String>,
+    /// The range that free command acts on when its parameters name none, as the engine resolved
+    /// it before the run: (sheet index, range).
+    pub free_range: Option<(usize, RangeRef)>,
+    /// Another editor's change ended copy mode, and nothing was copied since.
+    pub copy_ended: bool,
     /// Range rewrites racing edits ([`crate::clash`]).
     pub clash: crate::clash::Clashes,
     /// Range notices for the user: (the other person's uid, the sentence after their name).
@@ -237,6 +242,8 @@ impl Mapping {
             replays: Vec::new(),
             replay: None,
             free_run: None,
+            free_range: None,
+            copy_ended: false,
             clash: crate::clash::Clashes::default(),
             ranged: Vec::new(),
             cells_max: crate::local::CELLS_MAX,
@@ -398,7 +405,7 @@ impl GridApp<'_> {
                     planner.report(r, &mut plan)?;
                     random |= planner.random;
                     resync |= planner.resync;
-                    if let Some((note, old)) = rewrite_note(m, &layout, replica, r, replay.is_none(), &notes) {
+                    if let Some((note, old)) = rewrite_note(m, &layout, replica, r, replay.is_none(), &notes, !unapplied.is_empty()) {
                         notes.push(note);
                         stale.extend(old);
                     }
@@ -682,6 +689,7 @@ impl GridApp<'_> {
         match res {
             Ok(()) => {
                 m.applied_ops = new_len;
+                m.clash.caught_up(replica);
                 if let Some((sheet, sel)) = sel {
                     follow_selection(session, m.doc, sheet, &sel, &old_layout, &m.layout);
                 }
@@ -1069,6 +1077,7 @@ impl LiveApp<Grid> for GridApp<'_> {
             }
         }
         self.index_changes(replica, &all);
+        self.map.clash.caught_up(replica);
         if t.epoch && self.map.has_random {
             self.recalc_all();
         }
@@ -1109,6 +1118,7 @@ impl LiveApp<Grid> for GridApp<'_> {
             self.set_layout(held);
         } else {
             self.map.applied_ops = replica.ops_len();
+            self.map.clash.caught_up(replica);
         }
         out
     }
@@ -1199,19 +1209,28 @@ fn rewrite_note(
     r: &gridcraft_engine::EditReport,
     free: bool,
     earlier: &[crate::clash::Note],
+    busy: bool,
 ) -> Option<(crate::clash::Note, Vec<String>)> {
     let verb = crate::clash::verb(&r.command)?;
-    let run = m.free_run.as_deref() == Some(r.command.as_str()) || crate::gate::class(&r.command) == crate::gate::Class::Free;
-    if !free || !run {
+    let named = m.free_run.as_deref() == Some(r.command.as_str());
+    if !free || !(named || crate::gate::class(&r.command) == crate::gate::Class::Free) {
         return None;
     }
-    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
-    for (i, _) in &r.cells {
-        *counts.entry(*i).or_default() += 1;
-    }
-    let i = counts.into_iter().max_by_key(|(_, n)| *n)?.0;
-    let (areas, a1) = crate::clash::areas_of(layout, r, i)?;
-    let ((key, note), mut old) = m.clash.note(replica, &m.uid, verb, &areas, crate::clash::moves_cells(&r.command), &a1);
+    // The range the run acts on, when its parameters named none (resolved before it ran).
+    let acted = m.free_range.filter(|_| named && r.params.get("range").is_none());
+    let i = match acted {
+        Some((i, _)) if r.cells.iter().any(|(s, _)| *s == i) => i,
+        _ => {
+            let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+            for (i, _) in &r.cells {
+                *counts.entry(*i).or_default() += 1;
+            }
+            counts.into_iter().max_by_key(|(_, n)| *n)?.0
+        }
+    };
+    let acted = acted.filter(|(s, _)| *s == i).map(|(_, g)| g);
+    let (areas, a1) = crate::clash::areas_of(layout, r, i, acted)?;
+    let ((key, note), mut old) = m.clash.note(replica, &m.uid, verb, &areas, crate::clash::moves_cells(&r.command), &a1, busy);
     // A note of this batch is never removed as stale.
     old.retain(|k| !earlier.iter().any(|(e, _)| e == k));
     Some(((key, note), old))

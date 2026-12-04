@@ -11,7 +11,7 @@
 //! of its own (`clash/<uid>/<client>/<n>`) so the rewriting peer is told too. Each window keeps
 //! its newest [`KEEP`] notes and answers in the room and removes older ones.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_engine::EditReport;
@@ -37,6 +37,14 @@ const MINE_MAX: usize = 64;
 const KEEP: usize = 32;
 /// Past this many keys looked at, those the room no longer holds are forgotten.
 const LOOKED_MAX: usize = 1024;
+/// The most notes the room holds, from every window: past it, any window writing a note removes
+/// the oldest (those that had seen the least), so notes of windows that left go too. Answers to
+/// notes no longer held go once the room holds more than this many answers. Windows writing at
+/// the same time each prune what they see, so the room may hold one more per such window.
+const ROOM_MAX: usize = 128;
+/// The most clients a note's state vector names: past it, those heard from longest ago are left
+/// out (a reader takes a client left out as not seen, so it errs towards telling).
+const SV_MAX: usize = 256;
 
 /// What a range rewrite did, as the notices say it, for the commands that rewrite a range.
 #[must_use]
@@ -74,20 +82,33 @@ fn box_of(cells: impl Iterator<Item = CellRef>) -> Option<RangeRef> {
 /// and target; Text to Columns' source and output), never the formulas elsewhere it rewrote
 /// because they named moved cells. Also the text the notices show. `None` when it wrote nothing
 /// there.
-pub(crate) fn areas_of(layout: &Layout, r: &EditReport, i: usize) -> Option<(Vec<Area>, String)> {
+///
+/// `acted` is the range the command acted on when its parameters named none (the UI sends the
+/// selection, not a `range`): the engine resolved it from the selection or the current region
+/// before the command ran.
+pub(crate) fn areas_of(layout: &Layout, r: &EditReport, i: usize, acted: Option<RangeRef>) -> Option<(Vec<Area>, String)> {
     let cells: Vec<CellRef> = r.cells.iter().filter(|(s, _)| *s == i).map(|(_, c)| *c).collect();
     let formula = |wb: &gridcraft_model::Workbook, c: CellRef| wb.sheet(i).and_then(|s| s.cell(c)).is_some_and(|c| c.formula.is_some());
     // Cells whose content moved, not formulas only rewritten to follow it.
     let moved = || cells.iter().copied().filter(|c| !(formula(&r.before, *c) && formula(&r.after, *c)));
-    let range = param_range(r, "range");
+    let range = param_range(r, "range").or(acted);
     let ranges: Vec<RangeRef> = match r.command.as_str() {
         "data.sort" | "data.sortAscending" | "data.sortDescending" | "data.removeDuplicates" | "table.removeDuplicates" => {
             range.or_else(|| box_of(moved())).into_iter().collect()
         }
         "data.textToColumns" => match range {
             Some(src) => {
-                let out = box_of(cells.iter().copied().filter(|c| c.row >= src.start.row && c.row <= src.end.row && c.col >= src.start.col));
-                vec![out.map_or(src, |o| o.union(&src))]
+                // The output starts at `destination` (by default the source's first cell) and
+                // runs right over as many rows as the source has.
+                let to = r.params.get("destination").and_then(Json::as_str).and_then(|t| CellRef::parse(t.rsplit('!').next().unwrap_or(t).trim()));
+                let to = to.unwrap_or(src.start);
+                let last = to.row.saturating_add(src.height() - 1);
+                let out = box_of(cells.iter().copied().filter(|c| c.row >= to.row && c.row <= last && c.col >= to.col));
+                match out {
+                    Some(o) if o.intersects(&src) || to == src.start => vec![o.union(&src)],
+                    Some(o) => vec![src, o],
+                    None => vec![src],
+                }
             }
             None => box_of(moved()).into_iter().collect(),
         },
@@ -216,6 +237,10 @@ pub(crate) struct Clashes {
     /// Ranges told about lately, per author: the per-cell "also changed" notices inside them are
     /// left out (one notice for the range is enough).
     pub told: Vec<(String, Id, RangeRef)>,
+    /// Per yrs client: its clock when the engine last held everything the replica did, and when
+    /// (a count of those moments) that clock last moved.
+    heard: HashMap<String, (u32, u64)>,
+    caught: u64,
 }
 
 /// The key of note or answer `n` by `uid` from yrs client `client`.
@@ -284,7 +309,12 @@ impl Clashes {
     /// vector before it; `formulas`: whether a formula naming the areas is to be checked (a
     /// shift or a move changes what cells hold, so a reference written at the same time may
     /// name the wrong one). Also the keys of this peer's old notes to remove.
-    pub(crate) fn note(&mut self, doc: &GridDoc, uid: &str, verb: &str, areas: &[Area], formulas: bool, a1: &str) -> (Note, Vec<String>) {
+    ///
+    /// `busy`: remote changes are in the replica that the engine has not applied (an undo group
+    /// is open), so the command did not see them: the note names, for every other client, the
+    /// clock at which the engine last held all the replica held.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note(&mut self, doc: &GridDoc, uid: &str, verb: &str, areas: &[Area], formulas: bool, a1: &str, busy: bool) -> (Note, Vec<String>) {
         let client = doc.client_text();
         self.rewrites = Self::next(doc, RW, uid, &client, self.rewrites);
         let key = key_of(RW, uid, &client, self.rewrites);
@@ -292,10 +322,84 @@ impl Clashes {
         while self.mine.len() > MINE_MAX {
             self.mine.pop_first();
         }
-        let sv: serde_json::Map<String, Json> = doc.clocks().iter().map(|(c, n)| (c.clone(), Json::from(n.to_string()))).collect();
+        let (sv, cut) = self.seen(doc, &client, busy);
         let at: Vec<Json> = areas.iter().map(Area::to_json).collect();
-        let note = json!({"by": uid, "client": client, "verb": verb, "a1": a1, "at": at, "f": formulas, "sv": sv});
-        ((key, note), Self::stale_after(doc, RW, uid, &client, 1))
+        let mut note = json!({"by": uid, "client": client, "verb": verb, "a1": a1, "at": at, "f": formulas, "sv": sv});
+        if cut {
+            note["cut"] = Json::Bool(true);
+        }
+        let mut stale = Self::stale_after(doc, RW, uid, &client, 1);
+        for k in Self::room_stale(doc, &stale) {
+            if !stale.contains(&k) {
+                stale.push(k);
+            }
+        }
+        ((key, note), stale)
+    }
+
+    /// The engine holds everything the replica holds: remembers each client's clock, for a note
+    /// written while it does not (see [`note`](Self::note)), and which clients were heard from
+    /// lately (see [`SV_MAX`]).
+    pub(crate) fn caught_up(&mut self, doc: &GridDoc) {
+        self.caught += 1;
+        for (c, n) in doc.clocks() {
+            let e = self.heard.entry(c).or_insert((n, self.caught));
+            if e.0 != n {
+                *e = (n, self.caught);
+            }
+        }
+    }
+
+    /// The state vector a note carries: how much of each client's history the command saw. At
+    /// most [`SV_MAX`] clients (this one, then those heard from latest); `true` when some were
+    /// left out.
+    fn seen(&self, doc: &GridDoc, own: &str, busy: bool) -> (serde_json::Map<String, Json>, bool) {
+        let mut clocks: Vec<(String, u32)> = doc
+            .clocks()
+            .into_iter()
+            .map(|(c, n)| {
+                let n = if busy && c != own { self.heard.get(&c).map_or(0, |h| h.0.min(n)) } else { n };
+                (c, n)
+            })
+            .collect();
+        let cut = clocks.len() > SV_MAX;
+        if cut {
+            let when = |c: &str| if c == own { u64::MAX } else { self.heard.get(c).map_or(0, |h| h.1) };
+            clocks.sort_by(|a, b| when(&b.0).cmp(&when(&a.0)).then(b.1.cmp(&a.1)));
+            clocks.truncate(SV_MAX);
+        }
+        (clocks.into_iter().map(|(c, n)| (c, Json::from(n.to_string()))).collect(), cut)
+    }
+
+    /// Notes and answers of any window to remove once one more note is written, `going` being
+    /// keys already to be removed: past [`ROOM_MAX`] notes, the oldest (whose state vector adds
+    /// up to least: a later note saw at least what an earlier one did); past [`ROOM_MAX`]
+    /// answers, those to notes no longer held.
+    fn room_stale(doc: &GridDoc, going: &[String]) -> Vec<String> {
+        let notes: Vec<(String, Json)> = doc.meta_entries(RW).into_iter().filter(|(k, _)| !going.contains(k)).collect();
+        let mut out = Vec::new();
+        let over = (notes.len() + 1).saturating_sub(ROOM_MAX);
+        let mut held: HashSet<String> = notes.iter().map(|(k, _)| k.clone()).collect();
+        if over > 0 {
+            let mut aged: Vec<(u64, String)> = notes
+                .iter()
+                .map(|(k, n)| (n.get("sv").and_then(Json::as_object).map_or(0, |sv| sv.values().map(|v| num(Some(v))).sum()), k.clone()))
+                .collect();
+            aged.sort_unstable();
+            for (_, k) in aged.into_iter().take(over) {
+                held.remove(&k);
+                out.push(k);
+            }
+        }
+        let answers = doc.meta_entries(CLASH);
+        if answers.len() > ROOM_MAX {
+            for (k, a) in answers {
+                if a.get("rw").and_then(Json::as_str).is_none_or(|rw| !held.contains(rw)) && !going.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        out
     }
 
     /// Looks at the notes and answers in `doc` this peer has not looked at yet. Returns what to

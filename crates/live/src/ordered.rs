@@ -71,41 +71,59 @@ pub(crate) struct Pending {
 }
 
 /// The copy an Insert Copied Cells waits with, whole: what was copied is inserted from it even
-/// when copy mode ended while it waited (another editor's row or column change ends it).
+/// when another editor's row or column change ended copy mode while it waited.
 #[derive(Clone)]
-pub(crate) struct Clip(gridcraft_engine::Clipboard);
+pub(crate) struct Clip {
+    copy: gridcraft_engine::Clipboard,
+    /// Copied from this file: the sheet, axis and ids of the copied lines, so an insert whose
+    /// source lines were deleted meanwhile does not run.
+    lines: Option<(Id, AxisKind, Vec<Id>)>,
+}
 
 impl std::fmt::Debug for Clip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Clip({} {} of {})", self.0.sheet, self.0.selected.a1(), self.0.doc_uid)
+        write!(f, "Clip({} {} of {})", self.copy.sheet, self.copy.selected.a1(), self.copy.doc_uid)
     }
 }
 
 impl Clip {
-    fn of(c: &gridcraft_engine::Clipboard) -> Clip {
-        Clip(c.clone())
+    fn is(&self, c: &gridcraft_engine::Clipboard) -> bool {
+        Arc::ptr_eq(&self.copy.wb, &c.wb) && self.copy.sheet == c.sheet && self.copy.selected == c.selected && self.copy.doc_uid == c.doc_uid
     }
 
-    fn is(&self, c: &gridcraft_engine::Clipboard) -> bool {
-        Arc::ptr_eq(&self.0.wb, &c.wb) && self.0.sheet == c.sheet && self.0.selected == c.selected && self.0.doc_uid == c.doc_uid
+    /// Whether every copied line of this file is still there.
+    fn source_kept(&self, layout: &Layout) -> bool {
+        let Some((sheet, axis, ids)) = &self.lines else { return true };
+        let Some(sl) = layout.sheet_index(*sheet).and_then(|i| layout.sheets.get(i)) else { return false };
+        ids.iter().all(|id| matches!(sl.axis(*axis).pos_of(*id), Lookup::At(_)))
     }
 }
 
 /// Told when what was copied changed while an Insert Copied Cells waited for the lock.
 pub const CLIPBOARD_CHANGED_TEXT: &str = "You copied something else while your Insert Copied Cells waited for its turn, so nothing was inserted. Copy what you want to insert and do it again.";
+/// Told when the user ended copy mode (Esc) while an Insert Copied Cells waited for the lock.
+pub const COPY_ENDED_TEXT: &str =
+    "You ended copy mode while your Insert Copied Cells waited for its turn, so nothing was inserted. Copy what you want to insert and do it again.";
+/// Told when another editor deleted the copied rows or columns while an Insert Copied Cells
+/// waited for the lock.
+pub const COPY_DELETED_TEXT: &str =
+    "Another editor deleted the rows or columns you copied while your Insert Copied Cells waited for its turn, so nothing was inserted.";
 /// Told for Insert Cut Cells of whole rows or columns of the same file while editing live.
 pub const CUT_LINES_TEXT: &str =
     "Inserting cut rows or columns is not shared yet while editing live. Copy them and insert the copy, then delete the originals.";
 
-/// Puts back the copy an Insert Copied Cells waited with when copy mode ended while it waited
-/// (it was not the user who ended it: another editor changed rows or columns). `Err` is the text
-/// for the user when they copied something else meanwhile.
-pub(crate) fn clipboard_kept(p: &Pending, session: &mut Session) -> Result<(), String> {
+/// Puts back the copy an Insert Copied Cells waited with when another editor's row or column
+/// change ended copy mode while it waited (`ended_by_others`). `Err` is the text for the user
+/// when they copied something else or ended copy mode themselves meanwhile, or when the copied
+/// lines were deleted.
+pub(crate) fn clipboard_kept(p: &Pending, session: &mut Session, layout: &Layout, ended_by_others: bool) -> Result<(), String> {
     match (&p.clip, &session.clipboard) {
         (None, _) => Ok(()),
         (Some(clip), Some(c)) if clip.is(c) => Ok(()),
+        (Some(_), None) if !ended_by_others => Err(COPY_ENDED_TEXT.to_owned()),
+        (Some(clip), None) if !clip.source_kept(layout) => Err(COPY_DELETED_TEXT.to_owned()),
         (Some(clip), None) => {
-            session.clipboard = Some(clip.0.clone());
+            session.clipboard = Some(clip.copy.clone());
             Ok(())
         }
         (Some(_), Some(_)) => Err(CLIPBOARD_CHANGED_TEXT.to_owned()),
@@ -171,13 +189,18 @@ fn request_copied(session: &Session, layout: &Layout, params: &Json) -> Result<P
     };
     let pos = if axis == AxisKind::Rows { at.row } else { at.col };
     let line = sl.axis(axis).id_at(pos).ok_or_else(|| "the change lies outside the worksheet".to_owned())?;
+    // The copied lines by id, when copied from this file.
+    let source = layout.sheets.get(clipboard.sheet).filter(|_| clipboard.doc_uid == doc.uid).map(|src| {
+        let (a, b) = span_of(copied, axis);
+        (src.id, axis, (a..=b).filter_map(|p| src.axis(axis).id_at(p)).collect())
+    });
     Ok(Pending {
         command: INSERT_COPIED.to_owned(),
         anchors: vec![Slot { sheet: sl.id, axis, line }],
         count: lines,
         undelete: None,
         undo: None,
-        clip: Some(Clip::of(clipboard)),
+        clip: Some(Clip { copy: clipboard.clone(), lines: source }),
     })
 }
 

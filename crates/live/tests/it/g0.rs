@@ -406,12 +406,21 @@ const ORDERS: [Order; 4] = [Order::TypedFirst, Order::RewriteFirst, Order::Typed
 /// The typed value survives somewhere, or its author is told who replaced it. When neither saw
 /// the other, both are told of the range; when one saw the other, nobody is.
 fn race_typed(base: &[u8], id: &str, params: &Json, cell: &str) {
+    race_typed_from(base, id, params, None, cell);
+}
+
+/// [`race_typed`] with the rewriting peer's selection on `select` before it runs, as the UI
+/// leaves it (its parameters name no `range`).
+fn race_typed_from(base: &[u8], id: &str, params: &Json, select: Option<&str>, cell: &str) {
     for (rewriter, typist) in [(0, 1), (1, 0)] {
         for order in ORDERS {
             let mut room = Room::with(2, base.to_vec(), None);
             let what = format!("{id} by peer {rewriter}, {cell} typed by peer {typist}, {order:?}");
             let text = format!("typed by {typist}");
             let typed = json!({"cell": cell, "input": text});
+            if let Some(at) = select {
+                room.select(rewriter, at);
+            }
             match order {
                 Order::TypedFirst => {
                     room.run(typist, "cell.set", typed).unwrap();
@@ -808,4 +817,145 @@ fn whole_row_insert_copied_cells_runs_from_its_copy_after_waiting_for_the_lock()
     assert_eq!(value(&room, 1, "A6"), Value::Number(2.0));
     assert_eq!(value(&room, 1, "A7"), Value::Number(3.0));
     assert_eq!(value(&room, 1, "A8"), Value::Number(6.0), "the rows below moved down");
+}
+
+/// The base with a column of formulas next to the data (D1:D8 `=A1*10`...), so the current
+/// region is A1:D8 and a sort or shift moves formula cells.
+fn base_with_formula_column() -> Vec<u8> {
+    let setup: Vec<(&str, Json)> = (1..=8).map(|r| ("cell.set", json!({"cell": format!("D{r}"), "input": format!("=A{r}*10")}))).collect();
+    base_with(&setup)
+}
+
+#[test]
+fn a_sort_from_the_ribbon_names_the_current_region_with_its_formula_column() {
+    // The ribbon sends `{}`, the column menu `{"column": …}`: the engine sorts the current
+    // region around the active cell. D5 holds a formula the sort moves.
+    let base = base_with_formula_column();
+    race_typed_from(&base, "data.sortDescending", &json!({}), Some("A1"), "D5");
+    race_typed_from(&base, "data.sortDescending", &json!({"column": "C"}), Some("B3"), "D5");
+}
+
+#[test]
+fn remove_duplicates_from_the_ribbon_names_the_current_region() {
+    // Rows 2 and 3 are the same (A, B, C and the formula in D): Remove Duplicates drops row 3 and
+    // moves the rows below up, D6 among them.
+    let mut setup = vec![
+        ("cell.set", json!({"cell": "A3", "input": "2"})),
+        ("cell.set", json!({"cell": "B3", "input": "42"})),
+        ("cell.set", json!({"cell": "C3", "input": "xx 1"})),
+    ];
+    setup.extend((1..=8).map(|r| ("cell.set", json!({"cell": format!("D{r}"), "input": format!("=A{r}*10")}))));
+    race_typed_from(&base_with(&setup), "data.removeDuplicates", &json!({}), Some("A2"), "D6");
+}
+
+#[test]
+fn insert_and_delete_cells_from_the_dialog_name_the_selection() {
+    // The dialogs send only `shift`: the selection is the range.
+    let base = base_with_formula_column();
+    race_typed_from(&base, "home.insertCells", &json!({"shift": "down"}), Some("D3"), "D6");
+    race_typed_from(&base, "home.deleteCells", &json!({"shift": "up"}), Some("D2:D3"), "D7");
+    race_typed_from(&base_bytes(false), "home.deleteCells", &json!({"shift": "left"}), Some("A2"), "C2");
+}
+
+#[test]
+fn text_to_columns_from_the_dialog_names_the_source_and_the_destination() {
+    // As the dialog sends it: the selection is the source, the output goes to `destination`.
+    let params = json!({"tab": false, "semicolon": false, "comma": false, "space": true, "treatConsecutive": false, "other": "", "destination": "E1", "delimiters": [" "]});
+    race_typed_from(&base_bytes(false), "data.textToColumns", &params, Some("C1:C8"), "C5");
+    race_typed_from(&base_bytes(false), "data.textToColumns", &params, Some("C1:C8"), "F4");
+}
+
+#[test]
+fn a_shift_of_a_formula_column_from_the_dialog_checks_formulas_naming_it() {
+    // Bob writes a formula naming D5 while Alice shifts D3:D8 down from the dialog.
+    let base = base_with_formula_column();
+    let mut room = Room::with(2, base, None);
+    room.select(0, "D3");
+    room.run(1, "cell.set", json!({"cell": "F1", "input": "=D5+1"})).unwrap();
+    room.run(0, "home.insertCells", json!({"shift": "down"})).unwrap();
+    room.settle();
+    assert_converged(&room, "shift of a formula column");
+    assert!(room.notices_of(1).iter().any(|n| n.contains("while you wrote a formula that refers to it (F1)")), "{:?}", room.notices_of(1));
+    assert!(room.notices_of(0).iter().any(|n| n.contains("wrote a formula that refers to")), "{:?}", room.notices_of(0));
+}
+
+#[test]
+fn a_value_typed_in_an_undo_group_over_an_unapplied_change_tells_its_author() {
+    // Bob's C5 reaches Alice while her undo group is open, so her engine has not applied it; her
+    // value for C5, typed in the group, had not seen his.
+    let mut room = Room::new(2);
+    let token = room.peers[0].session.group_begin("macro").unwrap();
+    room.run(1, "cell.set", json!({"cell": "C5", "input": "from bob"})).unwrap();
+    room.settle();
+    room.run(0, "cell.set", json!({"cell": "C5", "input": "from alice"})).unwrap();
+    room.peers[0].session.group_end(token).unwrap();
+    room.settle();
+    assert_converged(&room, "typed in an undo group");
+    assert_eq!(value(&room, 1, "C5"), Value::Text("from alice".into()), "written after Bob's, so it wins");
+    assert!(room.notices_of(1).iter().any(|n| n.starts_with("Alice") && n.contains("also changed C5")), "{:?}", room.notices_of(1));
+}
+
+#[test]
+fn a_sort_in_an_undo_group_over_an_unapplied_change_tells_both() {
+    // The sort ran on what Alice's engine showed, without Bob's C5: its note must not count C5
+    // as seen.
+    let mut room = Room::new(2);
+    let token = room.peers[0].session.group_begin("macro").unwrap();
+    room.run(1, "cell.set", json!({"cell": "C5", "input": "from bob"})).unwrap();
+    room.settle();
+    room.select(0, "A1");
+    room.run(0, "data.sortDescending", json!({})).unwrap();
+    room.peers[0].session.group_end(token).unwrap();
+    room.settle();
+    assert_converged(&room, "sort in an undo group");
+    assert!(room.notices_of(1).iter().any(|n| n.starts_with("Alice") && n.contains("while you were editing it")), "{:?}", room.notices_of(1));
+    assert!(room.notices_of(0).iter().any(|n| n.starts_with("Bob") && n.contains("was editing")), "{:?}", room.notices_of(0));
+}
+
+#[test]
+fn notes_of_every_window_are_pruned_past_the_room_limit() {
+    let mut room = Room::new(5);
+    for round in 0..28 {
+        for i in 0..5 {
+            // A new largest value at the top: the sort moves it down, so every sort writes.
+            room.run(i, "cell.set", json!({"cell": "A1", "input": (100 + round * 5 + i).to_string()})).unwrap();
+            room.run(i, "data.sortAscending", json!({"range": "A1:C8", "column": "A"})).unwrap();
+        }
+        room.settle();
+    }
+    assert_converged(&room, "many sorts");
+    for (i, peer) in room.peers.iter().enumerate() {
+        let (notes, answers) = peer.live.notes_held();
+        // Windows writing at the same time each prune what they see: the room can hold one more
+        // per other writer, and no more.
+        assert!(notes <= 128 + 4, "peer {i}: {notes} notes");
+        assert!(notes >= 100, "peer {i}: the newest are kept: {notes}");
+        assert!(answers <= 128 + 5 * 32, "peer {i}: {answers} answers");
+    }
+}
+
+#[test]
+fn insert_copied_cells_is_dropped_when_the_user_ended_copy_mode_while_it_waited() {
+    let mut room = Room::new(2);
+    assert_eq!(room.run(1, "home.insertRows", json!({"rows": "10:10"})), Ok(Ran::Queued));
+    room.run(0, "edit.copy", json!({"range": "2:3"})).unwrap();
+    assert_eq!(room.run(0, "home.insertCopiedCells", json!({"at": "A6"})), Ok(Ran::Queued));
+    // Esc.
+    room.peers[0].session.clipboard = None;
+    room.settle();
+    assert_converged(&room, "insert copied rows after Esc");
+    assert!(room.notices_of(0).iter().any(|n| n == gridcraft_live::ordered::COPY_ENDED_TEXT), "{:?}", room.notices_of(0));
+    assert_eq!(value(&room, 1, "A6"), Value::Number(6.0), "nothing was inserted");
+}
+
+#[test]
+fn insert_copied_cells_is_dropped_when_its_source_rows_were_deleted_while_it_waited() {
+    let mut room = Room::new(2);
+    assert_eq!(room.run(1, "home.deleteRows", json!({"rows": "2:2"})), Ok(Ran::Queued));
+    room.run(0, "edit.copy", json!({"range": "2:3"})).unwrap();
+    assert_eq!(room.run(0, "home.insertCopiedCells", json!({"at": "A6"})), Ok(Ran::Queued));
+    room.settle();
+    assert_converged(&room, "insert copied rows after their source went");
+    assert!(room.notices_of(0).iter().any(|n| n == gridcraft_live::ordered::COPY_DELETED_TEXT), "{:?}", room.notices_of(0));
+    assert_eq!(value(&room, 1, "A5"), Value::Number(6.0), "row 2 went and nothing was inserted");
 }
