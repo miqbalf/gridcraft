@@ -24,7 +24,7 @@ on:
         type: boolean
         default: false
       live_build:
-        description: "GRIDCRAFT_LIVE_BUILD: the live build id of the web GridCraft the desktop app must join (the relay refuses a different one). Default: the dev and prod web build f2eff718"
+        description: "GRIDCRAFT_LIVE_BUILD: the live build id of the web GridCraft the desktop app must join (the relay refuses a different one). Since live revision 2 the schema is gridcraft/1_r2_<id>: the web build named here must be made from a source with LIVE_REVISION 2. Default: f2eff718 (a revision 1 web build; set the new one when the web is redeployed)"
         type: string
         default: "f2eff718"
 
@@ -42,7 +42,12 @@ env:
   # storytold/craft-fonts commit, checked out as ../craft-fonts (empty: the app embeds none).
   CRAFT_FONTS_REF: "b076417b5880bd4154bd22f00695b1d28c6bea83"
   # Baked in at compile time (crates/live: option_env!). It must equal the web build's id, or the
-  # relay refuses the desktop app (room schema gridcraft/1_<id>). A push run has no inputs: the default.
+  # relay refuses the desktop app. The room schema is gridcraft/1_r<LIVE_REVISION>_<id>
+  # (crates/live/src/session.rs). LIVE_REVISION is 2 since G0 (a cleared cell carries its author,
+  # range rewrite notes in meta): a revision 1 web build (gridcraft/1_<id>, such as f2eff718) and
+  # this desktop app refuse each other's rooms even with the same id, so release the desktop app
+  # against a web build of revision 2 and put that build's id here. A push run has no inputs: the
+  # default.
   GRIDCRAFT_LIVE_BUILD: ${{ inputs.live_build || 'f2eff718' }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0

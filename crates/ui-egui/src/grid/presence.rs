@@ -5,6 +5,9 @@
 //! ([`paint_tab_dots`]). Each drawn selection is an accessibility node, "Bob's selection, B3:D9 on
 //! Sheet1".
 //!
+//! A formula typed while another editor moved the cells it names is marked with a small
+//! triangle in its top left corner until it is written again.
+//!
 //! The colour is the badge's (`craft_ui::presence::colours_for` over the room), so a badge and
 //! the outline of the same person always agree.
 
@@ -22,6 +25,9 @@ const OUTLINE_EDITING: f32 = 3.5;
 /// Opacity of a range tint.
 const TINT: f32 = 0.15;
 const DOT: f32 = 3.5;
+/// Side of the triangle that marks a formula to check, and its colour.
+const MARK: f32 = 7.0;
+const MARK_COLOUR: Color32 = Color32::from_rgb(0xD9, 0x6C, 0x00);
 
 /// The range a peer has selected, as text: its first range, else its active cell.
 #[must_use]
@@ -60,6 +66,24 @@ pub(crate) fn paint(app: &SheetApp, ui: &egui::Ui, p: &Painter, geo: &Geo, sh: &
             &[("name", &peer.display), ("range", &selection_text(pos.active, &pos.ranges)), ("sheet", &sh.name)],
         );
         let id = ui.scope_id().with("gridcraft.live.selection").with(peer.id.as_str());
+        let response = ui.interact(geo.mirror_rect(cell), id, Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+    }
+    // A formula written while someone else moved the cells it names: a triangle in the cell's
+    // top left corner until it is written again (the notice said which cells).
+    for (s, at) in live.live().marked_cells() {
+        if s != si || geo.hidden_under_frozen(sh, at) {
+            continue;
+        }
+        let cell = geo.cell_rect(sh, at);
+        let a = cell.left_top();
+        p.with_clip_rect(cell.intersect(clip)).add(egui::Shape::convex_polygon(
+            vec![a, a + vec2(MARK, 0.0), a + vec2(0.0, MARK)],
+            MARK_COLOUR,
+            Stroke::NONE,
+        ));
+        let name = lang.tr_fill("Check the formula in {cell}: cells it refers to were moved while it was typed", &[("cell", &at.a1())]);
+        let id = ui.scope_id().with("gridcraft.live.check").with(at.a1());
         let response = ui.interact(geo.mirror_rect(cell), id, Sense::hover());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
     }

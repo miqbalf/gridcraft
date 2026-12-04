@@ -45,7 +45,7 @@
 //!   that hash differently are refused ([`crate::live_ticket::checked_base`]), so there is no join.
 //! - It then connects to the relay on the page's own host only ([`crate::live_ticket::same_host`];
 //!   a relative `/craft` is) over the page's `socket.io-client` (`craft-collab`'s `WebHub`),
-//!   announcing the `gridcraft/1_<build>` schema, and starts `GridLive` on the file with the
+//!   announcing the `gridcraft/1_r<revision>_<build>` schema (`gridcraft_live::schema`), and starts `GridLive` on the file with the
 //!   URL's hash and the ticket's access (a ticket without the update bit joins read-only).
 //!   If the fetch, the connect or the start fails, the window says why and the next `live` tries
 //!   again ([`crate::live_ticket::Joining`]).
