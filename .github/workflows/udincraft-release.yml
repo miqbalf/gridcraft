@@ -24,9 +24,9 @@ on:
         type: boolean
         default: false
       live_build:
-        description: "GRIDCRAFT_LIVE_BUILD: the live build id of the web GridCraft the desktop app must join (the relay refuses a different one). Since live revision 2 the schema is gridcraft/1_r2_<id>: the web build named here must be made from a source with LIVE_REVISION 2. Default: f2eff718 (a revision 1 web build; set the new one when the web is redeployed)"
+        description: "GRIDCRAFT_LIVE_BUILD: the live build id of the web GridCraft the desktop app must join (the relay refuses a different one). The web build must run live revision 2 (schema gridcraft/1_r2_<id>); a revision 1 id such as f2eff718 is refused by this workflow"
         type: string
-        default: "f2eff718"
+        required: true
 
 permissions:
   contents: read
@@ -46,9 +46,9 @@ env:
   # (crates/live/src/session.rs). LIVE_REVISION is 2 since G0 (a cleared cell carries its author,
   # range rewrite notes in meta): a revision 1 web build (gridcraft/1_<id>, such as f2eff718) and
   # this desktop app refuse each other's rooms even with the same id, so release the desktop app
-  # against a web build of revision 2 and put that build's id here. A push run has no inputs: the
-  # default.
-  GRIDCRAFT_LIVE_BUILD: ${{ inputs.live_build || 'f2eff718' }}
+  # against a web build of revision 2 and put that build's id here. There is no default; known
+  # revision 1 ids are refused below. A push run has no inputs and skips every job.
+  GRIDCRAFT_LIVE_BUILD: ${{ inputs.live_build }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
@@ -71,6 +71,8 @@ jobs:
         shell: bash
         run: |
           [[ "$GRIDCRAFT_LIVE_BUILD" =~ ^[A-Za-z0-9]{1,40}$ ]] || { echo "::error::GRIDCRAFT_LIVE_BUILD must be 1-40 ASCII letters and digits, got '$GRIDCRAFT_LIVE_BUILD'"; exit 1; }
+          # Web builds of live revision 1: a desktop app built for revision 2 can never join them.
+          case "$GRIDCRAFT_LIVE_BUILD" in f2eff718) echo "::error::$GRIDCRAFT_LIVE_BUILD is a live revision 1 web build; name a web build of revision 2"; exit 1;; esac
           echo "GRIDCRAFT_LIVE_BUILD=$GRIDCRAFT_LIVE_BUILD"
       - name: Rust toolchain
         run: |
@@ -169,6 +171,8 @@ jobs:
         shell: bash
         run: |
           [[ "$GRIDCRAFT_LIVE_BUILD" =~ ^[A-Za-z0-9]{1,40}$ ]] || { echo "::error::GRIDCRAFT_LIVE_BUILD must be 1-40 ASCII letters and digits, got '$GRIDCRAFT_LIVE_BUILD'"; exit 1; }
+          # Web builds of live revision 1: a desktop app built for revision 2 can never join them.
+          case "$GRIDCRAFT_LIVE_BUILD" in f2eff718) echo "::error::$GRIDCRAFT_LIVE_BUILD is a live revision 1 web build; name a web build of revision 2"; exit 1;; esac
           echo "GRIDCRAFT_LIVE_BUILD=$GRIDCRAFT_LIVE_BUILD"
       - name: Rust toolchain
         run: |
@@ -266,6 +270,8 @@ jobs:
         shell: bash
         run: |
           [[ "$GRIDCRAFT_LIVE_BUILD" =~ ^[A-Za-z0-9]{1,40}$ ]] || { echo "::error::GRIDCRAFT_LIVE_BUILD must be 1-40 ASCII letters and digits, got '$GRIDCRAFT_LIVE_BUILD'"; exit 1; }
+          # Web builds of live revision 1: a desktop app built for revision 2 can never join them.
+          case "$GRIDCRAFT_LIVE_BUILD" in f2eff718) echo "::error::$GRIDCRAFT_LIVE_BUILD is a live revision 1 web build; name a web build of revision 2"; exit 1;; esac
           echo "GRIDCRAFT_LIVE_BUILD=$GRIDCRAFT_LIVE_BUILD"
       - name: Rust toolchain
         shell: bash
