@@ -200,7 +200,11 @@ fn diff(doc: u64, command: &str, params: &Json, before: Arc<Workbook>, after: Ar
     // cell it changed (the block written at the target, the source cleared, the formulas whose
     // references followed it) is where the comparison by position finds it. With no line edit in
     // the command, the moves are left out and the cells are reported like any other writes.
-    if !restored && named.iter().all(|(_, e)| matches!(e, Edit::Move { .. } | Edit::MoveToSheet { .. })) {
+    // Insert or Delete Cells with a shift is the same: the cells move within their rows or
+    // columns, and no whole row or column moves.
+    if !restored
+        && named.iter().all(|(_, e)| matches!(e, Edit::Move { .. } | Edit::MoveToSheet { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. }))
+    {
         named.clear();
     }
     let mut r = EditReport {
