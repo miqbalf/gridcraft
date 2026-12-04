@@ -208,6 +208,18 @@ pub fn acted_range(s: &Session, command: &str, p: &Json) -> Option<(usize, Range
             let used = s.doc().ok()?.wb.sheet(sheet)?.used_range();
             Some((sheet, used.and_then(|u| r.intersection(&u)).unwrap_or(RangeRef::cell(r.start))))
         }
+        "home.insertCopiedCells" => {
+            // A block of copied cells (not whole lines) is inserted as Insert Cells of its size at
+            // `at`, else the selection's first cell.
+            let clip = s.clipboard.as_ref()?;
+            if clip.selected.is_full_rows() || clip.selected.is_full_cols() {
+                return None;
+            }
+            let sheet = target_sheet(s, p).ok()?;
+            let at = cell_param_on(s, p, "at", sheet).ok()?.unwrap_or(s.doc().ok()?.selection.current().start);
+            let end = at.offset(i64::from(clip.range.height()) - 1, i64::from(clip.range.width()) - 1)?;
+            Some((sheet, RangeRef::new(at, end)))
+        }
         "data.textToColumns" | "home.insertCells" | "home.deleteCells" | "range.move" => Some((target_sheet(s, p).ok()?, target_range(s, p).ok()?)),
         _ => None,
     }
