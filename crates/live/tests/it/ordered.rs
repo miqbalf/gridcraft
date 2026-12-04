@@ -805,10 +805,26 @@ fn a_broken_link_after_the_edit_ran_does_not_claim_it_will_be_sent_again() {
 }
 
 #[test]
-fn the_schema_the_host_joins_with_is_gridcraft_one_plus_the_build() {
+fn the_schema_the_host_joins_with_is_gridcraft_one_plus_the_revision_and_the_build() {
     let s = gridcraft_live::schema();
-    assert!(s.starts_with("gridcraft/1_") && s.len() > "gridcraft/1_".len(), "{s}");
+    let head = format!("gridcraft/1_r{}_", gridcraft_live::LIVE_REVISION);
+    assert!(s.starts_with(&head) && s.len() > head.len(), "{s}");
     assert!(s.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '.' || c == '-'), "{s}");
+}
+
+/// A peer of revision 1 (`gridcraft/1_<build>`, a clear written as `null`) names another schema
+/// than this build for the same build id, so the relay, which pins a room to the schema of its
+/// first join, refuses it (the relay test `an_old_revision_peer_is_refused` checks a real relay).
+#[test]
+fn a_peer_of_the_old_revision_names_another_schema() {
+    let s = gridcraft_live::schema();
+    let build = s.rsplit('_').next().unwrap();
+    assert_eq!(gridcraft_live::LIVE_REVISION, 2, "count up when a key changes meaning");
+    for old in [format!("gridcraft/1_{build}"), format!("gridcraft/1_r1_{build}")] {
+        assert_ne!(old, s);
+        // Same family (the relay types the roots by it), so only the pin tells them apart.
+        assert_eq!(old.split('_').next(), s.split('_').next());
+    }
 }
 
 #[test]

@@ -134,7 +134,11 @@ fn clearing_a_base_cell_survives_a_checkpoint_join() {
     let key = cell_key(Id::base(1), Id::base(1));
     let state = room.replica_state(1);
     let joined = GridDoc::from_state(&state).unwrap();
-    assert_eq!(joined.cell(sheet, &key), Entry::Cleared, "absent is not cleared, and the join keeps the difference");
+    // Since live revision 2 a clear is content with its author and nothing else, not `null`.
+    match joined.cell(sheet, &key) {
+        Entry::Set(c) => assert!(c.is_cleared() && c.u.as_deref() == Some("alice"), "{c:?}"),
+        other => panic!("absent is not cleared, and the join keeps the difference: {other:?}"),
+    }
     let wb = workbook_from_state(&room.base(), &state, None).unwrap();
     assert!(wb.sheet(0).unwrap().cell(a1("B2")).is_none_or(|c| !c.has_content()), "B2 is empty for a peer that joins from the state");
     // A peer that joins the running room by replay agrees.

@@ -32,14 +32,25 @@ use crate::volatile::LiveVolatile;
 /// Another editor, with the selection as the host draws it.
 pub type Peer = craft_live::Peer<GridPos>;
 
-/// The relay's schema string for this build: `gridcraft/1_<build>` (Ruling R1). `<build>` is the
-/// compile-time `GRIDCRAFT_LIVE_BUILD` (ASCII letters and digits, at most 40), else the crate
-/// version, so a room never mixes engine builds.
+/// The revision of what the room's keys mean, in the schema string: peers of another revision
+/// read the same keys differently and must not share a room. Count it up whenever a key gets a
+/// new meaning or a rule old peers would not follow.
+///
+/// - 1: the M1 schema ([`crate::schema`]).
+/// - 2: a cleared cell is written as content with its author and what they saw
+///   ([`CellContent::cleared`](crate::CellContent::cleared)), not `null`; range rewrites leave
+///   notes in `meta` (`rw/<uid>`, `clash/<uid>`, [`crate::clash`]).
+pub const LIVE_REVISION: u32 = 2;
+
+/// The relay's schema string for this build: `gridcraft/1_r<revision>_<build>` (Ruling R1).
+/// `gridcraft/1` is the family the relay types the roots by; `<revision>` is [`LIVE_REVISION`];
+/// `<build>` is the compile-time `GRIDCRAFT_LIVE_BUILD` (ASCII letters and digits, at most 40),
+/// else the crate version, so a room never mixes engine builds or revisions.
 #[must_use]
 pub fn schema() -> String {
     let build: String = option_env!("GRIDCRAFT_LIVE_BUILD").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).take(40).collect();
     let build = if build.is_empty() { env!("CARGO_PKG_VERSION").to_owned() } else { build };
-    format!("gridcraft/1_{build}")
+    format!("gridcraft/1_r{LIVE_REVISION}_{build}")
 }
 
 /// Why a session did not start.
@@ -451,6 +462,10 @@ impl<H: Hub> GridLive<H> {
             self.undo_notified = true;
             self.map.notices.push(UNDO_FAILED_TEXT.to_owned());
         }
+        for (uid, rest) in std::mem::take(&mut self.map.ranged) {
+            let who = self.names.get(&uid).cloned().unwrap_or(uid);
+            self.map.notices.push(format!("{who} {rest}"));
+        }
         for (uid, cell) in std::mem::take(&mut self.map.lost) {
             let who = self.names.get(&uid).cloned().unwrap_or(uid);
             self.map.notices.push(format!("{who} also changed {cell}; their value was kept."));
@@ -490,6 +505,7 @@ impl<H: Hub> GridLive<H> {
                     count: 0,
                     undelete: Some((*sheet, *axis, ids.clone())),
                     undo: Some(r.clone()),
+                    clip: None,
                 },
                 _ => Pending {
                     command: if *axis == AxisKind::Rows { "home.deleteRows" } else { "home.deleteColumns" }.to_owned(),
@@ -497,6 +513,7 @@ impl<H: Hub> GridLive<H> {
                     count: 0,
                     undelete: None,
                     undo: Some(r.clone()),
+                    clip: None,
                 },
             };
             match self.enqueue(pending) {
@@ -578,24 +595,7 @@ impl<H: Hub> GridLive<H> {
                 self.flush(session);
                 Ok(Ran::Done(done))
             }
-            Class::Free => {
-                self.activate(session)?;
-                if !self.core.editable() {
-                    return Err(self.core.not_editable());
-                }
-                // Rows or columns a free command inserted or deleted would go out unordered:
-                // the mapping refuses them while this is set.
-                self.map.free_run = true;
-                let done = session.execute(id, params);
-                if done.is_ok() {
-                    if id == "formulas.calculateNow" {
-                        self.core.queue().push(GridEdit::CalculateNow);
-                    }
-                    self.flush(session);
-                }
-                self.map.free_run = false;
-                Ok(Ran::Done(done.map_err(|e| e.to_string())?))
-            }
+            Class::Free => self.run_free(session, id, params),
             Class::Ordered => {
                 self.activate(session)?;
                 if !self.core.editable() {
@@ -608,6 +608,51 @@ impl<H: Hub> GridLive<H> {
         }
     }
 
+    fn run_free(&mut self, session: &mut Session, id: &str, params: Json) -> Result<Ran, String> {
+        self.activate(session)?;
+        if !self.core.editable() {
+            return Err(self.core.not_editable());
+        }
+        // Rows or columns this command's own report inserts or deletes would go out unordered:
+        // the mapping refuses them while this names it.
+        self.map.free_run = Some(id.to_owned());
+        let done = session.execute(id, params);
+        if done.is_ok() {
+            if id == "formulas.calculateNow" {
+                self.core.queue().push(GridEdit::CalculateNow);
+            }
+            self.flush(session);
+        }
+        self.map.free_run = None;
+        Ok(Ran::Done(done.map_err(|e| e.to_string())?))
+    }
+
+    /// Runs `id` as a free command whatever the gate says (the test that a free run's own rows or
+    /// columns are refused).
+    ///
+    /// # Errors
+    /// As [`GridLive::run`].
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn run_free_for_test(&mut self, session: &mut Session, id: &str, params: Json) -> Result<Ran, String> {
+        self.run_free(session, id, params)
+    }
+
+    /// Lowers the most cells one command may write ([`crate::local::CELLS_MAX`]). For tests only.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn set_cells_max(&mut self, n: usize) {
+        self.map.cells_max = n;
+    }
+
+    /// Cells holding a formula written while a range it names was rewritten by someone else
+    /// (a sort, a shift of cells): the host marks them until the formula is written again.
+    /// (sheet index, cell).
+    #[must_use]
+    pub fn marked_cells(&self) -> Vec<(usize, CellRef)> {
+        self.map.clash.marked(&self.map.layout)
+    }
+
     /// Brings deleted lines back (the undo of a delete, G11's, and tests): an `Undelete` op,
     /// through the same lock as any ordered edit.
     ///
@@ -618,7 +663,7 @@ impl<H: Hub> GridLive<H> {
         if !self.core.editable() {
             return Err(self.core.not_editable());
         }
-        self.enqueue(Pending { command: String::new(), anchors: Vec::new(), count: 0, undelete: Some((sheet, axis, ids)), undo: None })
+        self.enqueue(Pending { command: String::new(), anchors: Vec::new(), count: 0, undelete: Some((sheet, axis, ids)), undo: None, clip: None })
     }
 
     fn enqueue(&mut self, pending: Pending) -> Result<Ran, String> {
@@ -826,7 +871,7 @@ impl<H: Hub> GridLive<H> {
             self.core.queue().push(GridEdit::Undelete { sheet, axis, ids });
             self.flush(session);
         } else {
-            match resolve(&p, &self.map.layout) {
+            match crate::ordered::clipboard_kept(&p, session).and_then(|()| resolve(&p, &self.map.layout)) {
                 Err(text) => self.map.notices.push(text),
                 Ok(params) => match session.execute(&p.command, params) {
                     Ok(_) => self.flush(session),

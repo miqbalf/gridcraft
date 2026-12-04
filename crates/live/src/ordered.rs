@@ -66,6 +66,49 @@ pub(crate) struct Pending {
     pub undelete: Option<(Id, AxisKind, Vec<Id>)>,
     /// The undo or redo this edit runs, if it is one.
     pub undo: Option<crate::undo::Replay>,
+    /// Insert Copied Cells: what was copied when it was asked for. It runs only on that copy.
+    pub clip: Option<Clip>,
+}
+
+/// Which copy an Insert Copied Cells waits with: the copy's snapshot, sheet and range.
+#[derive(Clone)]
+pub(crate) struct Clip {
+    wb: Arc<gridcraft_model::Workbook>,
+    sheet: usize,
+    selected: RangeRef,
+    doc: u64,
+}
+
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Clip({} {} of {})", self.sheet, self.selected.a1(), self.doc)
+    }
+}
+
+impl Clip {
+    fn of(c: &gridcraft_engine::Clipboard) -> Clip {
+        Clip { wb: c.wb.clone(), sheet: c.sheet, selected: c.selected, doc: c.doc_uid }
+    }
+
+    fn is(&self, c: &gridcraft_engine::Clipboard) -> bool {
+        Arc::ptr_eq(&self.wb, &c.wb) && self.sheet == c.sheet && self.selected == c.selected && self.doc == c.doc_uid
+    }
+}
+
+/// Told when what was copied changed while an Insert Copied Cells waited for the lock.
+pub const CLIPBOARD_CHANGED_TEXT: &str = "You copied something else while your Insert Copied Cells waited for its turn, so nothing was inserted. Copy what you want to insert and do it again.";
+/// Told for Insert Cut Cells of whole rows or columns of the same file while editing live.
+pub const CUT_LINES_TEXT: &str =
+    "Inserting cut rows or columns is not shared yet while editing live. Copy them and insert the copy, then delete the originals.";
+
+/// Whether the copy an Insert Copied Cells waited with is still what is copied. `Err` is the text
+/// for the user.
+pub(crate) fn clipboard_kept(p: &Pending, session: &Session) -> Result<(), String> {
+    match &p.clip {
+        None => Ok(()),
+        Some(clip) if session.clipboard.as_ref().is_some_and(|c| clip.is(c)) => Ok(()),
+        Some(_) => Err(CLIPBOARD_CHANGED_TEXT.to_owned()),
+    }
 }
 
 fn axis_of(command: &str) -> Option<(AxisKind, bool)> {
@@ -103,8 +146,17 @@ pub(crate) fn routed(session: &Session, command: &str, params: &Json) -> Option<
 /// Insert Copied Cells of whole rows or columns: the line the copy goes before, by id.
 fn request_copied(session: &Session, layout: &Layout, params: &Json) -> Result<Pending, String> {
     let doc = session.active().ok_or_else(|| "no workbook".to_owned())?;
-    let copied = session.clipboard.as_ref().ok_or_else(|| "Nothing to paste.".to_owned())?.selected;
+    let clipboard = session.clipboard.as_ref().ok_or_else(|| "Nothing to paste.".to_owned())?;
+    // A cut moves the lines within the file: inserted and deleted in one step, not yet ordered.
+    if clipboard.cut && clipboard.doc_uid == doc.uid {
+        return Err(CUT_LINES_TEXT.to_owned());
+    }
+    let copied = clipboard.selected;
     let axis = if copied.is_full_rows() { AxisKind::Rows } else { AxisKind::Cols };
+    let lines = if axis == AxisKind::Rows { copied.height() } else { copied.width() };
+    if lines as usize > LINES_MAX {
+        return Err(TOO_MANY_TEXT.to_owned());
+    }
     let sheet = match params.get("sheet") {
         Some(v) if v.is_u64() => v.as_u64().and_then(|i| usize::try_from(i).ok()).filter(|i| *i < doc.wb.sheets.len()),
         Some(v) => v.as_str().and_then(|n| doc.wb.sheet_index(n)),
@@ -118,7 +170,14 @@ fn request_copied(session: &Session, layout: &Layout, params: &Json) -> Result<P
     };
     let pos = if axis == AxisKind::Rows { at.row } else { at.col };
     let line = sl.axis(axis).id_at(pos).ok_or_else(|| "the change lies outside the worksheet".to_owned())?;
-    Ok(Pending { command: INSERT_COPIED.to_owned(), anchors: vec![Slot { sheet: sl.id, axis, line }], count: 0, undelete: None, undo: None })
+    Ok(Pending {
+        command: INSERT_COPIED.to_owned(),
+        anchors: vec![Slot { sheet: sl.id, axis, line }],
+        count: lines,
+        undelete: None,
+        undo: None,
+        clip: Some(Clip::of(clipboard)),
+    })
 }
 
 fn parse_span(text: &str) -> Option<RangeRef> {
@@ -164,7 +223,7 @@ pub(crate) fn request(session: &Session, layout: &Layout, command: &str, params:
             return Err(TOO_MANY_TEXT.to_owned());
         }
         let line = sl.axis(axis).id_at(a).ok_or_else(|| "the change lies outside the worksheet".to_owned())?;
-        return Ok(Pending { command: command.to_owned(), anchors: vec![make(line)], count, undelete: None, undo: None });
+        return Ok(Pending { command: command.to_owned(), anchors: vec![make(line)], count, undelete: None, undo: None, clip: None });
     }
     let spans: Vec<(u32, u32)> = match (count_param, spans.first()) {
         (Some(c), Some((a, _))) => vec![(*a, a.saturating_add(c.max(1) - 1))],
@@ -177,7 +236,7 @@ pub(crate) fn request(session: &Session, layout: &Layout, command: &str, params:
         }
         anchors.extend((a..=b).filter_map(|p| sl.axis(axis).id_at(p)).map(make));
     }
-    Ok(Pending { command: command.to_owned(), anchors, count: 0, undelete: None, undo: None })
+    Ok(Pending { command: command.to_owned(), anchors, count: 0, undelete: None, undo: None, clip: None })
 }
 
 fn name_of(axis: AxisKind, a: u32, b: u32) -> String {

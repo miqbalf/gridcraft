@@ -60,6 +60,19 @@ pub struct CellContent {
 }
 
 impl CellContent {
+    /// Cleared content: nothing but who cleared it and what they saw there (`u`, `p`), so a
+    /// clear that wins over a concurrent entry tells that entry's author, as any overwrite does.
+    #[must_use]
+    pub fn cleared(by: &str, seen: String) -> CellContent {
+        CellContent { u: Some(by.to_owned()), p: Some(seen), ..CellContent::default() }
+    }
+
+    /// Whether this holds no content (a cleared cell, [`CellContent::cleared`]).
+    #[must_use]
+    pub fn is_cleared(&self) -> bool {
+        self.v.is_none() && self.f.is_none() && self.py.is_none()
+    }
+
     /// A hash of the content as stored, naming this exact version of a cell.
     #[must_use]
     pub fn fingerprint(&self) -> String {
@@ -241,6 +254,34 @@ impl GridDoc {
             _ => (0, String::new()),
         };
         Meta { base: text(META_BASE), seed, epoch }
+    }
+
+    /// The meta entries whose key starts with `prefix`, as JSON.
+    #[must_use]
+    pub fn meta_entries(&self, prefix: &str) -> Vec<(String, Value)> {
+        let txn = self.y.doc().transact();
+        self.roots
+            .meta
+            .iter(&txn)
+            .filter(|(k, _)| k.starts_with(prefix))
+            .filter_map(|(k, v)| match v {
+                Out::Any(a) => Some((k.to_string(), to_json(&a))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// This replica's yrs client id, as text (how [`clocks`](Self::clocks) names it).
+    #[must_use]
+    pub fn client_text(&self) -> String {
+        self.y.doc().client_id().get().to_string()
+    }
+
+    /// How much of each writer's history this replica holds: client id (as text) to clock.
+    #[must_use]
+    pub fn clocks(&self) -> BTreeMap<String, u32> {
+        let txn = self.y.doc().transact();
+        txn.state_vector().iter().map(|(c, n)| (c.get().to_string(), *n)).collect()
     }
 
     /// Whether the document holds a sheet with this id.
@@ -763,6 +804,11 @@ impl GridTxn<'_> {
     pub fn push_op(&mut self, op: &Op) {
         let len = self.roots.ops.len(&self.txn);
         self.roots.ops.insert_range(&mut self.txn, len, [to_any(&op.to_json())]);
+    }
+
+    /// Write a meta entry (a range rewrite's note, see `crate::clash`).
+    pub fn put_meta(&mut self, key: &str, v: &Value) {
+        self.roots.meta.insert(&mut self.txn, key, to_any(v));
     }
 
     /// Count the recalculation epoch up by one, naming `by`.

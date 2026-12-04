@@ -2,12 +2,14 @@
 //!
 //! ```text
 //! "meta"    YMap    "base": sha256 hex of the base bytes; "seed": RAND seed (base 36 text);
-//!                   "epoch": [n, by]
+//!                   "epoch": [n, by]; "rw/<uid>", "clash/<uid>": range rewrite notes
+//!                   (revision 2, `crate::clash`)
 //! "sheets"  YArray  sheet ids in tab order
 //! "sheet"   YMap    sheet id (base 36) -> YMap:
 //!     "rows", "cols"       YArray  explicit prefix of line ids
 //!     "rows_x", "cols_x"   YMap    deleted line id -> true
-//!     "cells"              YMap    "r.c" -> cell content; null = cleared
+//!     "cells"              YMap    "r.c" -> cell content; null = cleared (since revision 2 a
+//!                                  clear is written as content with only `u` and `p`)
 //!     "fmt"                YMap    "r.c" -> style key; null = cleared
 //!     "rinfo", "cinfo"     YMap    "<id>/<p>" -> line property
 //!     props                "defw", "defh", …

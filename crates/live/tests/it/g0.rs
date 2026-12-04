@@ -368,18 +368,285 @@ fn g0_commands_mixed_converge() {
                 }
             }
             room.settle();
-            let what = format!("seed {seed}, {peers} peers");
-            let first = room.finger(0);
-            for i in 1..peers {
-                let other = room.finger(i);
-                assert!(first == other, "{what}: peers 0 and {i} differ\n{}", diff(&first, &other));
-            }
-            let state = room.replica_state(0);
-            let base = room.base();
-            let source = volatile_for(&base, &state).unwrap();
-            let oracle = workbook_from_state(&base, &state, Some(source)).unwrap();
-            let want = finger(&oracle);
-            assert!(first == want, "{what}: the peers differ from base plus state\n{}", diff(&first, &want));
+            // Peers, base plus state and the saved file agree.
+            assert_converged(&room, &format!("seed {seed}, {peers} peers"));
         }
     }
+}
+
+/// Whether peer `i` was told that `by` changed what it typed: the per-cell "also changed" notice
+/// or the range notice.
+fn told_by(room: &Room, i: usize, by: &str) -> bool {
+    room.notices_of(i).iter().any(|n| n.starts_with(by) && (n.contains("also changed") || n.contains("while you were editing")))
+}
+
+/// Whether some cell of the first sheet shows `text`.
+fn shows(room: &Room, i: usize, text: &str) -> bool {
+    room.wb(i).sheet(0).unwrap().cells.iter().any(|(_, c)| c.value == Value::Text(text.into()))
+}
+
+/// How `rewriter` running a range rewrite and `typist` typing into `cell` are ordered.
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    /// Neither saw the other: the typist typed first.
+    TypedFirst,
+    /// Neither saw the other: the rewrite ran first.
+    RewriteFirst,
+    /// The rewriting peer saw the typed value.
+    TypedSeen,
+    /// The typist saw the rewrite.
+    RewriteSeen,
+}
+
+const ORDERS: [Order; 4] = [Order::TypedFirst, Order::RewriteFirst, Order::TypedSeen, Order::RewriteSeen];
+
+/// Runs a rewrite against a value typed inside its range, in every order and with each peer in
+/// each role (yrs picks the winner of a concurrent write by client, so both outcomes come up).
+/// The typed value survives somewhere, or its author is told who replaced it. When neither saw
+/// the other, both are told of the range; when one saw the other, nobody is.
+fn race_typed(base: &[u8], id: &str, params: &Json, cell: &str) {
+    for (rewriter, typist) in [(0, 1), (1, 0)] {
+        for order in ORDERS {
+            let mut room = Room::with(2, base.to_vec(), None);
+            let what = format!("{id} by peer {rewriter}, {cell} typed by peer {typist}, {order:?}");
+            let text = format!("typed by {typist}");
+            let typed = json!({"cell": cell, "input": text});
+            match order {
+                Order::TypedFirst => {
+                    room.run(typist, "cell.set", typed).unwrap();
+                    room.run(rewriter, id, params.clone()).unwrap();
+                }
+                Order::RewriteFirst => {
+                    room.run(rewriter, id, params.clone()).unwrap();
+                    room.run(typist, "cell.set", typed).unwrap();
+                }
+                Order::TypedSeen => {
+                    room.run(typist, "cell.set", typed).unwrap();
+                    room.settle();
+                    room.run(rewriter, id, params.clone()).unwrap();
+                }
+                Order::RewriteSeen => {
+                    room.run(rewriter, id, params.clone()).unwrap();
+                    room.settle();
+                    room.run(typist, "cell.set", typed).unwrap();
+                }
+            }
+            room.settle();
+            assert_converged(&room, &what);
+            let (who, other) = (crate::support::NAMES[rewriter], crate::support::NAMES[typist]);
+            // Once the rewriting peer saw the value, replacing it is an ordinary later edit by
+            // someone who had it on screen (Text to Columns writes over its output, as a paste does).
+            let seen_first = matches!(order, Order::TypedSeen);
+            assert!(
+                seen_first || shows(&room, typist, &text) || told_by(&room, typist, who),
+                "{what}: the typed value vanished untold: {:?}",
+                room.notices_of(typist)
+            );
+            let range_told = |i: usize| room.notices_of(i).iter().any(|n| n.contains("while you were editing") || n.contains("was editing"));
+            match order {
+                Order::TypedFirst | Order::RewriteFirst => {
+                    assert!(
+                        room.notices_of(typist).iter().any(|n| n.starts_with(who) && n.contains("while you were editing it; check your changes.")),
+                        "{what}: the typist is told of the range: {:?}",
+                        room.notices_of(typist)
+                    );
+                    assert!(
+                        room.notices_of(rewriter)
+                            .iter()
+                            .any(|n| n.starts_with(other) && n.contains("was editing") && n.contains("check your changes.")),
+                        "{what}: the rewriting peer is told: {:?}",
+                        room.notices_of(rewriter)
+                    );
+                }
+                Order::TypedSeen | Order::RewriteSeen => {
+                    assert!(!range_told(0) && !range_told(1), "{what}: no clash, no notice: {:?} {:?}", room.notices_of(0), room.notices_of(1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn delete_cells_racing_a_value_typed_in_the_cleared_cell_never_loses_it_silently() {
+    // A6 goes, A7:A8 move up: A8 is cleared.
+    race_typed(&base_bytes(false), "home.deleteCells", &json!({"range": "A6", "shift": "up"}), "A8");
+    race_typed(&base_bytes(false), "home.deleteCells", &json!({"range": "A6", "shift": "up"}), "A7");
+    race_typed(&base_bytes(false), "home.deleteCells", &json!({"range": "A2", "shift": "left"}), "C2");
+}
+
+#[test]
+fn insert_cells_racing_a_value_typed_in_its_range_never_loses_it_silently() {
+    race_typed(&base_bytes(false), "home.insertCells", &json!({"range": "A3", "shift": "down"}), "A5");
+    race_typed(&base_bytes(false), "home.insertCells", &json!({"range": "A3", "shift": "right"}), "B3");
+}
+
+#[test]
+fn a_sort_racing_a_value_typed_in_its_range_never_loses_it_silently() {
+    race_typed(&base_bytes(false), "data.sortDescending", &json!({"range": "A1:C8", "column": "A"}), "C5");
+}
+
+#[test]
+fn remove_duplicates_racing_a_value_typed_in_its_range_never_loses_it_silently() {
+    let bytes = base_with(&[("range.setValues", json!({"range": "A1:A4", "values": [[1], [1], [2], [2]]}))]);
+    // Two rows go: A7:A8 are cleared.
+    race_typed(&bytes, "data.removeDuplicates", &json!({"range": "A1:A8", "header": false}), "A8");
+    race_typed(&bytes, "data.removeDuplicates", &json!({"range": "A1:A8", "header": false}), "A3");
+}
+
+#[test]
+fn text_to_columns_racing_a_value_typed_in_its_output_never_loses_it_silently() {
+    let bytes = base_with(&[("cell.set", json!({"cell": "E1", "input": "a,b,c"}))]);
+    race_typed(&bytes, "data.textToColumns", &json!({"range": "E1", "delimiters": [","]}), "F1");
+}
+
+#[test]
+fn a_move_racing_a_value_typed_at_its_target_never_loses_it_silently() {
+    race_typed(&base_bytes(false), "range.move", &json!({"range": "A1:A2", "to": "F1", "overwrite": true}), "F2");
+}
+
+#[test]
+fn a_formula_typed_while_the_cells_it_names_shift_is_flagged() {
+    for (rewriter, typist) in [(0, 1), (1, 0)] {
+        for order in ORDERS {
+            let mut room = Room::new(2);
+            let what = format!("peer {rewriter} shifts, peer {typist} types a formula, {order:?}");
+            let formula = json!({"cell": "E1", "input": "=A5*2"});
+            let shift = json!({"range": "A3", "shift": "down"});
+            match order {
+                Order::TypedFirst => {
+                    room.run(typist, "cell.set", formula).unwrap();
+                    room.run(rewriter, "home.insertCells", shift).unwrap();
+                }
+                Order::RewriteFirst => {
+                    room.run(rewriter, "home.insertCells", shift).unwrap();
+                    room.run(typist, "cell.set", formula).unwrap();
+                }
+                Order::TypedSeen => {
+                    room.run(typist, "cell.set", formula).unwrap();
+                    room.settle();
+                    room.run(rewriter, "home.insertCells", shift).unwrap();
+                }
+                Order::RewriteSeen => {
+                    room.run(rewriter, "home.insertCells", shift).unwrap();
+                    room.settle();
+                    room.run(typist, "cell.set", formula).unwrap();
+                }
+            }
+            room.settle();
+            assert_converged(&room, &what);
+            let (who, other) = (crate::support::NAMES[rewriter], crate::support::NAMES[typist]);
+            let e1 = (0usize, a1("E1"));
+            let flagged = |room: &Room, i: usize| room.peers[i].live.marked_cells().contains(&e1);
+            match order {
+                Order::TypedFirst | Order::RewriteFirst => {
+                    assert!(
+                        room.notices_of(typist)
+                            .iter()
+                            .any(|n| n.starts_with(who) && n.contains("shifted cells in") && n.contains("(E1); check the formula.")),
+                        "{what}: {:?}",
+                        room.notices_of(typist)
+                    );
+                    assert!(
+                        room.notices_of(rewriter)
+                            .iter()
+                            .any(|n| n.starts_with(other) && n.contains("wrote a formula that refers to") && n.contains("(E1)")),
+                        "{what}: {:?}",
+                        room.notices_of(rewriter)
+                    );
+                    assert!(flagged(&room, typist) && flagged(&room, rewriter), "{what}: E1 is marked on both");
+                    // Writing the formula again (checked) takes the mark away.
+                    room.run(typist, "cell.set", json!({"cell": "E1", "input": "=A6*2"})).unwrap();
+                    room.settle();
+                    assert!(!flagged(&room, typist), "{what}: the mark goes once the formula is written again");
+                }
+                Order::TypedSeen | Order::RewriteSeen => {
+                    assert!(!flagged(&room, 0) && !flagged(&room, 1), "{what}: nothing raced, nothing marked");
+                    assert!(room.notices_of(0).iter().chain(room.notices_of(1)).all(|n| !n.contains("formula")), "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_free_run_that_inserts_rows_is_refused_and_put_back() {
+    let mut room = Room::new(2);
+    let (before, seq) = (room.finger(0), room.relay.seq());
+    let p = &mut room.peers[0];
+    // Insert Rows is ordered; run as if it were free, its own report must be refused.
+    let _ = p.live.run_free_for_test(&mut p.session, "home.insertRows", json!({"rows": "2:2"}));
+    room.settle();
+    assert_eq!(room.finger(0), before, "the rows were taken back");
+    assert!(room.notices_of(0).iter().any(|n| n == NOT_YET_TEXT), "{:?}", room.notices_of(0));
+    assert_eq!(room.relay.seq(), seq, "nothing was sent");
+    assert_converged(&room, "after the refusal");
+    // A free command is not caught by it.
+    let told = room.notices_of(0).len();
+    room.run(0, "data.sortDescending", json!({"range": "A1:A8", "column": "A"})).unwrap();
+    room.settle();
+    assert_eq!(room.notices_of(0).len(), told, "{:?}", room.notices_of(0));
+    assert_eq!(value(&room, 1, "A1"), Value::Number(8.0));
+    assert_converged(&room, "a free command after it");
+}
+
+#[test]
+fn insert_copied_cells_runs_only_on_the_copy_it_waited_with() {
+    let mut room = Room::new(2);
+    room.run(0, "edit.copy", json!({"range": "2:3"})).unwrap();
+    let before = room.finger(0);
+    assert_eq!(room.run(0, "home.insertCopiedCells", json!({"at": "A6"})), Ok(Ran::Queued));
+    // Something else is copied before the lock is granted.
+    room.run(0, "edit.copy", json!({"range": "C1:C2"})).unwrap();
+    room.settle();
+    assert_eq!(room.finger(0), before, "nothing was inserted");
+    assert!(room.notices_of(0).iter().any(|n| n == gridcraft_live::ordered::CLIPBOARD_CHANGED_TEXT), "{:?}", room.notices_of(0));
+    assert_converged(&room, "after the refusal");
+}
+
+#[test]
+fn insert_copied_cells_of_too_many_or_cut_lines_is_refused_before_it_waits() {
+    let mut room = Room::new(2);
+    let locks = *room.peers[0].locks.borrow();
+    room.run(0, "edit.copy", json!({"range": format!("1:{}", gridcraft_live::LINES_MAX + 1)})).unwrap();
+    assert_eq!(room.run(0, "home.insertCopiedCells", json!({"at": "A6"})), Err(gridcraft_live::TOO_MANY_TEXT.to_owned()));
+    room.run(0, "edit.cut", json!({"range": "2:3"})).unwrap();
+    assert_eq!(room.run(0, "home.insertCopiedCells", json!({"at": "A6"})), Err(gridcraft_live::ordered::CUT_LINES_TEXT.to_owned()));
+    room.settle();
+    assert_eq!(*room.peers[0].locks.borrow(), locks, "the lock was never asked for");
+    assert_converged(&room, "after the refusals");
+}
+
+#[test]
+fn a_command_writing_more_cells_than_the_cap_is_refused() {
+    let mut room = Room::new(2);
+    let (before, seq) = (room.finger(0), room.relay.seq());
+    room.peers[0].live.set_cells_max(10);
+    // 24 cells change.
+    let _ = room.run(0, "data.sortDescending", json!({"range": "A1:C8", "column": "A"}));
+    room.settle();
+    assert_eq!(room.finger(0), before, "the sort was put back");
+    assert!(room.notices_of(0).iter().any(|n| n == gridcraft_live::TOO_MANY_CELLS_TEXT), "{:?}", room.notices_of(0));
+    assert_eq!(room.relay.seq(), seq, "nothing was sent");
+    assert!(gridcraft_live::TOO_MANY_CELLS_TEXT.contains("1,000,000") && gridcraft_live::CELLS_MAX == 1_000_000);
+}
+
+/// A sort of 50,000 rows (by two columns: 100,000 cells) is shared and saves.
+#[test]
+fn a_sort_of_fifty_thousand_rows_is_shared() {
+    const ROWS: u32 = 50_000;
+    let mut wb = gridcraft_model::Workbook::new();
+    if let Some(s) = wb.sheet_mut(0) {
+        for r in 0..ROWS {
+            s.set_cell(gridcraft_core::CellRef::new(r, 0), gridcraft_model::Cell::value(Value::Number(f64::from(r))));
+            s.set_cell(gridcraft_core::CellRef::new(r, 1), gridcraft_model::Cell::value(Value::Text(format!("row {r}").into())));
+        }
+    }
+    let bytes = io::save_bytes(&wb, FILE).unwrap();
+    let mut room = Room::with(2, bytes, None);
+    room.run(0, "data.sortDescending", json!({"range": format!("A1:B{ROWS}"), "column": "A"})).unwrap();
+    room.settle();
+    assert!(room.notices_of(0).iter().all(|n| n != gridcraft_live::TOO_MANY_CELLS_TEXT && n != NOT_YET_TEXT), "{:?}", room.notices_of(0));
+    assert_eq!(value(&room, 1, "A1"), Value::Number(f64::from(ROWS - 1)));
+    assert_eq!(value(&room, 1, "B1"), Value::Text(format!("row {}", ROWS - 1).into()));
+    assert_converged(&room, "a 50,000-row sort");
 }

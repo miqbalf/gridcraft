@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use craft_collab::native::NativeHub;
-use craft_collab::{Hub, Replica};
+use craft_collab::{Hub, Replica, ServerMsg};
 use craft_live::{Access, LiveStatus};
 use gridcraft_core::{CellRef, Value};
 use gridcraft_engine::{Session, io};
@@ -588,4 +588,33 @@ async fn a_desktop_window_rejoins_on_its_renewed_ticket_after_a_relay_restart() 
     })
     .await;
     let _ = std::fs::remove_dir_all(&desk.dir);
+}
+
+/// The relay pins a room to the schema of its first join: a peer of the old live revision
+/// (`gridcraft/1_<build>`, which writes a clear as `null`) is refused from a room this build opened.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs relay"]
+async fn an_old_revision_peer_is_refused() {
+    let (relay, secret, room, file) = setup();
+    let mut cs = vec![Client::join(&relay, &secret, &room, "alice", &file).await];
+    until(&mut cs, 20, "the first client Live", all_live).await;
+    let now_schema = schema();
+    let build = now_schema.rsplit('_').next().unwrap_or_default();
+    let old = format!("gridcraft/1_{build}");
+    let token = ticket(&secret, &room, "olga", &format!("olga-{}", now()));
+    let mut hub = NativeHub::connect_as(&relay, &token, None, Some(&old)).await.expect("connects");
+    let deadline = mono() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while mono() < deadline {
+        seen.extend(hub.poll());
+        if seen.iter().any(|m| matches!(m, ServerMsg::Joined { .. }) || m.refuses_connection().is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen.iter().any(|m| m.refuses_connection() == Some(craft_collab::REFUSED_SCHEMA)), "the old revision was let in: {seen:?}");
+    assert!(!seen.iter().any(|m| matches!(m, ServerMsg::Joined { .. })), "{seen:?}");
+    // A second peer of this build is let in.
+    cs.push(Client::join(&relay, &secret, &room, "bob", &file).await);
+    until(&mut cs, 20, "both clients Live", all_live).await;
 }

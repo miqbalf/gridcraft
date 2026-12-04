@@ -3,7 +3,10 @@
 //! Only what differs between the report's `before` and `after` is written, part by part (a cell's
 //! content, its format, a row's height, its hidden flag), so a peer's concurrent change to a
 //! different part of the same cell or line is kept. A part that ends up equal to the base file's
-//! removes its key; a part cleared against a base that holds something writes `null`.
+//! removes its key; a part cleared against a base that holds something writes `null`, except
+//! cell content: a cleared cell is written as content with only its author and what they saw
+//! (`CellContent::cleared`, live schema revision 2), so a clear that wins over a concurrent entry
+//! is told like any other overwrite.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -14,7 +17,7 @@ use serde_json::Value as Json;
 
 use crate::axis::AxisKind;
 use crate::cells::{Home, is_random, same_content, to_content};
-use crate::doc::{Entry, GridDoc};
+use crate::doc::{CellContent, Entry, GridDoc};
 use crate::gate::NOT_YET_TEXT;
 use crate::ids::{Id, cell_key};
 use crate::layout::Layout;
@@ -44,7 +47,15 @@ pub(crate) struct Planner<'a> {
     /// The lines the edit inserted (sheet index, axis, position): blank in `before`, so what
     /// they took from the line before them is written.
     pub inserted: &'a [(usize, AxisKind, u32)],
+    /// The most cells one command may write ([`CELLS_MAX`]).
+    pub cells_max: usize,
 }
+
+/// The most cells one command may write while editing live: a sort of 50,000 rows by 20 columns.
+/// Every written cell stays in the room (with its author) until the room is saved.
+pub const CELLS_MAX: usize = 1_000_000;
+/// Told when a command would write more than [`CELLS_MAX`] cells.
+pub const TOO_MANY_CELLS_TEXT: &str = "This change would write more than 1,000,000 cells at once, more than a shared file takes in one step. Do it in smaller parts, or end live editing first.";
 
 fn refused<T>() -> Result<T, LocalError> {
     Err(LocalError::Refused(NOT_YET_TEXT.to_owned()))
@@ -60,6 +71,9 @@ impl Planner<'_> {
     pub(crate) fn report(&mut self, r: &EditReport, plan: &mut Plan) -> Result<(), LocalError> {
         if !r.unshared.is_empty() {
             return refused();
+        }
+        if r.cells.len() > self.cells_max {
+            return Err(LocalError::Refused(TOO_MANY_CELLS_TEXT.to_owned()));
         }
         for (sheet, at) in &r.cells {
             self.cell(r, *sheet, *at, plan)?;
@@ -95,26 +109,28 @@ impl Planner<'_> {
         let (cb, ca) = (before.cell(at), after.cell(at));
         let base = base_cell(self.base, i, row, col);
         let same_place = row.base_index() == Some(at.row) && col.base_index() == Some(at.col);
+        // What this replica holds there now: a write names it, so a concurrent one is told apart.
+        let seen = || match self.doc.cell(sheet.id, &cell_key(row, col)) {
+            Entry::Set(seen) => seen.fingerprint(),
+            _ => "0".to_owned(),
+        };
         let content = if same_content(cb, ca) {
             Put::Keep
         } else {
             match ca.filter(|c| c.has_content()) {
                 None if base.is_none_or(|b| !b.has_content()) => Put::Reset,
-                None => Put::Clear,
+                // A clear is content with an author, not `null`: when it wins over an entry
+                // typed at the same time, that entry's author is told, as for any overwrite.
+                None => Put::Set(CellContent::cleared(self.uid, seen())),
                 Some(c) if same_place && same_content(base, Some(c)) && self.reads_as_base(c, base, sheet.id) => Put::Reset,
                 Some(c) => {
                     let home = Home { layout: self.layout, sheet: sheet.id.0 };
-                    let mut content = to_content(c, &home, self.uid);
-                    if let Some(x) = content.as_mut() {
-                        x.p = Some(match self.doc.cell(sheet.id, &cell_key(row, col)) {
-                            Entry::Set(seen) => seen.fingerprint(),
-                            _ => "0".to_owned(),
-                        });
-                    }
+                    let mut content = to_content(c, &home, self.uid).unwrap_or_else(|| CellContent::cleared(self.uid, String::new()));
+                    content.p = Some(seen());
                     if c.formula.as_ref().is_some_and(|f| is_random(&f.text)) {
                         self.random = true;
                     }
-                    content.map_or(Put::Clear, Put::Set)
+                    Put::Set(content)
                 }
             }
         };

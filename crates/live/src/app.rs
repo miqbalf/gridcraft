@@ -92,9 +92,15 @@ pub(crate) struct Mapping {
     pub replays: Vec<Replay>,
     /// The ordered undo or redo running now: the command it runs lands on the other stack.
     pub replay: Option<Replay>,
-    /// A free command is being run and flushed: it may not insert or delete rows or columns,
-    /// which only the structure lock orders.
-    pub free_run: bool,
+    /// The free command being run and flushed: its own report may not insert or delete rows or
+    /// columns, which only the structure lock orders.
+    pub free_run: Option<String>,
+    /// Range rewrites racing edits ([`crate::clash`]).
+    pub clash: crate::clash::Clashes,
+    /// Range notices for the user: (the other person's uid, the sentence after their name).
+    pub ranged: Vec<crate::clash::Told>,
+    /// The most cells one command may write ([`crate::local::CELLS_MAX`]; tests lower it).
+    pub cells_max: usize,
     /// Keys each undo left alone, for one notice per undo: (the author's uid if known, where).
     pub undo_skipped: Vec<Vec<(Option<String>, String)>>,
     /// Changes a local call wrote that the engine has yet to take (an undo's writes).
@@ -230,7 +236,10 @@ impl Mapping {
             undo: crate::undo::UndoLog::default(),
             replays: Vec::new(),
             replay: None,
-            free_run: false,
+            free_run: None,
+            clash: crate::clash::Clashes::default(),
+            ranged: Vec::new(),
+            cells_max: crate::local::CELLS_MAX,
             undo_skipped: Vec::new(),
             landing: Vec::new(),
             replay_busy: false,
@@ -323,6 +332,8 @@ impl GridApp<'_> {
         let mut layout = m.layout.clone();
         let mut minted = m.lines_minted;
         let (mut calculate, mut random, mut resync, mut ordered) = (false, false, false, false);
+        // A range rewrite run now leaves a note for peers editing in its range (`crate::clash`).
+        let mut note: Option<Value> = None;
         for e in edits {
             match e {
                 GridEdit::Command(r) if r.doc == m.doc => {
@@ -330,7 +341,7 @@ impl GridApp<'_> {
                     let replay = if r.edits.is_empty() {
                         None
                     } else {
-                        if m.space == 0 || m.free_run {
+                        if m.space == 0 || m.free_run.as_deref() == Some(r.command.as_str()) {
                             return Err(LocalError::Refused(crate::gate::NOT_YET_TEXT.to_owned()));
                         }
                         ordered = true;
@@ -373,10 +384,12 @@ impl GridApp<'_> {
                         random: false,
                         before: replay.as_ref(),
                         inserted: &inserted,
+                        cells_max: m.cells_max,
                     };
                     planner.report(r, &mut plan)?;
                     random |= planner.random;
                     resync |= planner.resync;
+                    note = rewrite_note(m, &layout, replica, r, replay.is_none()).or(note);
                 }
                 GridEdit::Command(_) => {}
                 // Taken one by one in `local`, never here.
@@ -461,9 +474,13 @@ impl GridApp<'_> {
                         }
                     }
                     chunk.write(t, &m.uid);
+                    if let (0, Some(j)) = (n, &note) {
+                        t.put_meta(&format!("{}{}", crate::clash::RW, m.uid), j);
+                    }
                 })
                 .map_err(|e| LocalError::Failed(e.to_string()))?;
             m.skipped += replica.write_skipped();
+            log_writes(m, replica, &chunk.cells, &layout);
             for ((root, sheet, key), before) in keys.into_iter().zip(befores) {
                 let after = undo::read(replica, root, sheet, &key);
                 if after != before {
@@ -474,7 +491,12 @@ impl GridApp<'_> {
                 match &w.content {
                     crate::split::Put::Set(_) if m.mine.len() < MINE_MAX => {
                         if let Entry::Set(stored) = replica.cell(w.sheet, &w.key) {
-                            m.recent.insert((w.sheet, w.key.clone()), stored.clone());
+                            // A clear typed nothing a delete of its row could take away.
+                            if stored.is_cleared() {
+                                m.recent.remove(&(w.sheet, w.key.clone()));
+                            } else {
+                                m.recent.insert((w.sheet, w.key.clone()), stored.clone());
+                            }
                             m.mine.insert((w.sheet, w.key.clone()), stored);
                         }
                     }
@@ -661,6 +683,30 @@ impl GridApp<'_> {
                 m.removed.clear();
                 m.rebuilds = m.rebuilds.saturating_add(1);
                 self.resync(replica)
+            }
+        }
+    }
+
+    /// Checks the rewrite notes that came in against this peer's own writes, notes what to tell
+    /// the user, and writes the answers ([`crate::clash`]).
+    fn check_rewrites(&mut self, replica: &mut GridDoc) -> Vec<Vec<u8>> {
+        let wb = self.current();
+        let name = |i: usize| wb.as_ref().and_then(|w| w.sheet(i)).map(|s| s.name.to_string());
+        let m = &mut *self.map;
+        let (told, answers) = m.clash.check(replica, &m.layout, &m.uid, &name);
+        m.ranged.extend(told);
+        if answers.is_empty() || m.space == 0 {
+            return Vec::new();
+        }
+        match replica.write(|t| {
+            for (k, j) in &answers {
+                t.put_meta(k, j);
+            }
+        }) {
+            Ok(u) => vec![u],
+            Err(e) => {
+                log::warn!("gridcraft-live: the answer to a range rewrite was not written ({e})");
+                Vec::new()
             }
         }
     }
@@ -932,6 +978,10 @@ impl LiveApp<Grid> for GridApp<'_> {
     }
 
     fn received(&mut self, replica: &mut GridDoc, changes: Vec<GridChange>) -> (Vec<GridChange>, Vec<Vec<u8>>) {
+        let mut out = Vec::new();
+        if changes.iter().any(|c| matches!(c, GridChange::Meta)) {
+            out = self.check_rewrites(replica);
+        }
         for c in &changes {
             let GridChange::Cells { sheet, keys } = c else { continue };
             for k in keys {
@@ -950,13 +1000,19 @@ impl LiveApp<Grid> for GridApp<'_> {
                     let concurrent = now.p.as_ref().is_some_and(|p| *p != mine.fingerprint());
                     self.map.mine.remove(&key);
                     if concurrent && let Some(who) = now.u.clone().filter(|u| *u != self.map.uid) {
-                        let cell = self.a1(*sheet, k);
-                        self.map.lost.push((who, cell));
+                        let at =
+                            parse_cell_key(k).and_then(|(r, c)| self.map.layout.sheet_index(*sheet).and_then(|i| self.map.layout.cell_at(i, r, c)));
+                        // Inside a range the user was told about as a whole, once is enough.
+                        if !at.is_some_and(|at| self.map.clash.covers(&who, *sheet, at)) {
+                            let cell = self.a1(*sheet, k);
+                            self.map.lost.push((who, cell));
+                        }
                     }
                 }
             }
         }
-        (changes, Vec::new())
+        self.map.clash.trim_told();
+        (changes, out)
     }
 
     fn apply(&mut self, replica: &GridDoc, changes: &[GridChange]) -> Result<(), String> {
@@ -1091,6 +1147,42 @@ fn new_lines(layout: &Layout, steps: &[Step]) -> Vec<(usize, AxisKind, u32)> {
         }
     }
     out
+}
+
+/// Notes this peer's cell writes just made, for the range rewrite check (`crate::clash`).
+fn log_writes(m: &mut Mapping, replica: &GridDoc, cells: &[crate::split::CellWrite], layout: &Layout) {
+    let client = replica.client_text();
+    let clock = replica.clocks().get(&client).copied().unwrap_or(0);
+    let mut by_sheet: BTreeMap<Id, Vec<String>> = BTreeMap::new();
+    for w in cells.iter().filter(|w| !matches!(w.content, Put::Keep)) {
+        by_sheet.entry(w.sheet).or_default().push(w.key.clone());
+    }
+    for (sheet, keys) in by_sheet {
+        m.clash.wrote(&client, clock, sheet, keys, layout);
+    }
+}
+
+/// The note a range rewrite leaves (`crate::clash`): the box around the cells it wrote, on the
+/// sheet where it wrote most, and what this replica had seen before writing.
+/// `None` unless `r` is a free run of a range rewrite (`free`: no structural edits).
+fn rewrite_note(m: &mut Mapping, layout: &Layout, replica: &GridDoc, r: &gridcraft_engine::EditReport, free: bool) -> Option<Value> {
+    let verb = crate::clash::verb(&r.command)?;
+    if !free || m.free_run.as_deref() != Some(r.command.as_str()) {
+        return None;
+    }
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for (i, _) in &r.cells {
+        *counts.entry(*i).or_default() += 1;
+    }
+    let i = counts.into_iter().max_by_key(|(_, n)| *n)?.0;
+    let area = crate::clash::Area::around(layout, i, r.cells.iter().filter(|(s, _)| *s == i).map(|(_, c)| *c))?;
+    let a1 = {
+        let cells: Vec<CellRef> = r.cells.iter().filter(|(s, _)| *s == i).map(|(_, c)| *c).collect();
+        let (r0, c0) = cells.iter().fold((u32::MAX, u32::MAX), |(a, b), c| (a.min(c.row), b.min(c.col)));
+        let (r1, c1) = cells.iter().fold((0, 0), |(a, b), c| (a.max(c.row), b.max(c.col)));
+        RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)).a1()
+    };
+    Some(m.clash.note(&m.uid, verb, &a1, &area, &replica.clocks()))
 }
 
 /// Notes the entries this peer typed that a delete by `by` took away (it had not seen them).
