@@ -13,7 +13,7 @@ use crate::support::{FILE, Room, a1};
 fn m2_command_is_refused_while_live_and_the_workbook_is_unchanged() {
     let mut room = Room::new(2);
     let (before, seq) = (room.finger(0), room.relay.seq());
-    let r = room.run(0, "data.sort", json!({"range": "A1:A6", "header": false, "keys": [{"column": "A"}]}));
+    let r = room.run(0, "home.mergeCells", json!({"range": "A1:B2"}));
     assert_eq!(r, Err(NOT_YET_TEXT.to_owned()));
     room.settle();
     assert_eq!(room.finger(0), before, "the workbook is as it was");

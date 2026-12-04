@@ -92,6 +92,9 @@ pub(crate) struct Mapping {
     pub replays: Vec<Replay>,
     /// The ordered undo or redo running now: the command it runs lands on the other stack.
     pub replay: Option<Replay>,
+    /// A free command is being run and flushed: it may not insert or delete rows or columns,
+    /// which only the structure lock orders.
+    pub free_run: bool,
     /// Keys each undo left alone, for one notice per undo: (the author's uid if known, where).
     pub undo_skipped: Vec<Vec<(Option<String>, String)>>,
     /// Changes a local call wrote that the engine has yet to take (an undo's writes).
@@ -227,6 +230,7 @@ impl Mapping {
             undo: crate::undo::UndoLog::default(),
             replays: Vec::new(),
             replay: None,
+            free_run: false,
             undo_skipped: Vec::new(),
             landing: Vec::new(),
             replay_busy: false,
@@ -326,7 +330,7 @@ impl GridApp<'_> {
                     let replay = if r.edits.is_empty() {
                         None
                     } else {
-                        if m.space == 0 {
+                        if m.space == 0 || m.free_run {
                             return Err(LocalError::Refused(crate::gate::NOT_YET_TEXT.to_owned()));
                         }
                         ordered = true;

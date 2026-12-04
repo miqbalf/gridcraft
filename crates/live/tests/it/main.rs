@@ -10,6 +10,8 @@ mod fingerprint;
 #[cfg(feature = "test-util")]
 mod free;
 #[cfg(feature = "test-util")]
+mod g0;
+#[cfg(feature = "test-util")]
 mod gate;
 #[cfg(feature = "test-util")]
 mod junk;

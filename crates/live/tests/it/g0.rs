@@ -1,0 +1,385 @@
+//! G0: commands that were refused while editing live and only change what the room already
+//! shares (cells, formats, sizes, hidden flags, rows and columns through the lock). Each one is
+//! run by one peer while another edits at the same time; the peers must agree, agree with the
+//! base plus the room's state, and the workbook saved from that state must read back the same.
+
+use gridcraft_core::Value;
+use gridcraft_engine::{DocState, Session, Trust, io};
+use gridcraft_live::{NOT_YET_TEXT, Ran, volatile_for, workbook_from_state};
+use serde_json::{Value as Json, json};
+
+use crate::support::{FILE, Room, a1, base_bytes, diff, finger};
+use crate::{Rng, seeds_or};
+
+/// The shared state, the oracle built from it and the saved file all show what the peers show.
+fn assert_converged(room: &Room, what: &str) {
+    room.assert_all_live(what);
+    let first = room.finger(0);
+    for i in 1..room.peers.len() {
+        let other = room.finger(i);
+        assert!(first == other, "{what}: peers 0 and {i} differ\n{}", diff(&first, &other));
+    }
+    let state = room.replica_state(0);
+    let base = room.base();
+    let source = volatile_for(&base, &state).unwrap();
+    let oracle = workbook_from_state(&base, &state, Some(source)).unwrap();
+    let want = finger(&oracle);
+    assert!(first == want, "{what}: the peers differ from base plus state\n{}", diff(&first, &want));
+    let bytes = io::save_bytes(&oracle, FILE).unwrap();
+    let saved = io::open_bytes(FILE, &bytes).unwrap().0;
+    let back = finger(&saved);
+    assert!(first == back, "{what}: the saved file reads back differently\n{}", diff(&first, &back));
+}
+
+/// Peer 0 runs `id` while peer 1 types into a cell the command does not touch (and, when given,
+/// one it does): both edits are kept or one wins, and everything converges.
+fn shared(room: &mut Room, id: &str, params: Json, inside: Option<&str>) -> Json {
+    let before = room.finger(0);
+    room.run(1, "cell.set", json!({"cell": "J20", "input": "bob was here"})).unwrap();
+    if let Some(cell) = inside {
+        room.run(1, "cell.set", json!({"cell": cell, "input": "bob inside"})).unwrap();
+    }
+    let out = match room.run(0, id, params) {
+        Ok(Ran::Done(v)) => v,
+        other => panic!("{id}: expected it to run now, got {other:?}"),
+    };
+    room.settle();
+    assert_converged(room, id);
+    assert!(room.notices_of(0).iter().all(|n| n != NOT_YET_TEXT), "{id} was refused: {:?}", room.notices_of(0));
+    assert_ne!(room.finger(0), before, "{id} changed the workbook");
+    let bob = room.wb(0).sheet(0).unwrap().cell(a1("J20")).map(|c| c.value.clone());
+    assert_eq!(bob, Some(Value::Text("bob was here".into())), "{id}: the other editor's concurrent edit is kept");
+    out
+}
+
+fn value(room: &Room, i: usize, cell: &str) -> Value {
+    room.wb(i).sheet(0).unwrap().cell(a1(cell)).map(|c| c.value.clone()).unwrap_or(Value::Empty)
+}
+
+/// A base made by running engine commands on the standard one.
+fn base_with(setup: &[(&str, Json)]) -> Vec<u8> {
+    let mut s = Session::new();
+    let wb = io::open_bytes(FILE, &base_bytes(false)).unwrap().0;
+    s.add_document(DocState::new(wb, None, FILE.into(), Trust::FromFile));
+    for (id, p) in setup {
+        s.execute(id, p.clone()).unwrap_or_else(|e| panic!("setup {id}: {e}"));
+    }
+    io::save_bytes(&s.active().unwrap().wb, FILE).unwrap()
+}
+
+#[test]
+fn sort_is_shared() {
+    let mut room = Room::new(2);
+    shared(&mut room, "data.sortDescending", json!({"range": "A1:A8", "column": "A"}), None);
+    assert_eq!(value(&room, 1, "A1"), Value::Number(8.0));
+    shared(&mut room, "data.sortAscending", json!({"range": "A1:A8", "column": "A"}), None);
+    assert_eq!(value(&room, 1, "A1"), Value::Number(1.0));
+    shared(&mut room, "data.sort", json!({"range": "A1:C8", "header": false, "keys": [{"column": "C", "order": "desc"}]}), Some("E3"));
+    assert_eq!(value(&room, 1, "C1"), Value::Text("xx 7".into()));
+    assert_eq!(value(&room, 1, "A1"), Value::Number(8.0), "rows move whole");
+}
+
+#[test]
+fn a_sort_racing_a_typed_value_in_its_range_converges() {
+    let mut rng = Rng(7);
+    for seed in seeds_or(8) {
+        let mut room = Room::new(2);
+        let cell = format!("A{}", 1 + rng.below(8));
+        room.run(1, "cell.set", json!({"cell": cell, "input": format!("{seed}")})).unwrap();
+        room.run(0, "data.sortDescending", json!({"range": "A1:A8", "column": "A"})).unwrap();
+        if seed % 2 == 0 {
+            room.pump(1);
+        }
+        room.settle();
+        assert_converged(&room, &format!("seed {seed}"));
+    }
+}
+
+#[test]
+fn remove_duplicates_and_text_to_columns_are_shared() {
+    let mut room = Room::new(2);
+    room.run(0, "range.setValues", json!({"range": "A1:A4", "values": [[1], [1], [2], [2]]})).unwrap();
+    room.settle();
+    let out = shared(&mut room, "data.removeDuplicates", json!({"range": "A1:A8", "header": false}), None);
+    assert_eq!(out["removed"], 2);
+    room.run(1, "cell.set", json!({"cell": "E1", "input": "a,b,c"})).unwrap();
+    room.settle();
+    shared(&mut room, "data.textToColumns", json!({"range": "E1", "delimiters": [","]}), None);
+    assert_eq!(value(&room, 1, "G1"), Value::Text("c".into()));
+}
+
+#[test]
+fn table_remove_duplicates_is_shared() {
+    let bytes = base_with(&[
+        ("range.setValues", json!({"range": "E1:E5", "values": [["Name"], ["x"], ["x"], ["y"], ["y"]]})),
+        ("insert.table", json!({"range": "E1:E5", "header": true})),
+    ]);
+    let mut room = Room::with(2, bytes, None);
+    let tables = room.wb(0).sheet(0).unwrap().tables.clone();
+    assert!(!tables.is_empty(), "the base has a table");
+    let out = shared(&mut room, "table.removeDuplicates", json!({"range": "E1:E5"}), None);
+    assert_eq!(out["removed"], 2, "{out}");
+    assert_eq!(room.wb(1).sheet(0).unwrap().tables, tables, "the table itself is unchanged");
+}
+
+#[test]
+fn what_if_tools_writing_cells_are_shared() {
+    let mut room = Room::new(2);
+    // B1 is =SUM(A1:A8) = 36.
+    shared(&mut room, "data.goalSeek", json!({"set": "B1", "to": 100, "changing": "A1"}), None);
+    assert!(matches!(value(&room, 1, "A1"), Value::Number(n) if (n - 65.0).abs() < 0.01));
+    room.run(0, "range.setValues", json!({"range": "D3:D5", "values": [[1], [2], [3]]})).unwrap();
+    room.run(0, "cell.set", json!({"cell": "E2", "input": "=A2*10"})).unwrap();
+    room.settle();
+    shared(&mut room, "data.dataTable", json!({"range": "D2:E5", "columnInput": "A2"}), None);
+    assert_eq!(value(&room, 1, "E5"), Value::Number(30.0));
+    shared(&mut room, "data.consolidate", json!({"sources": ["Sheet1!A1:A8", "Sheet1!D3:D5"], "destination": "G1", "function": "sum"}), None);
+    shared(&mut room, "data.analysisToolPak", json!({"tool": "descriptive", "range": "A1:A8", "output": "L1"}), None);
+}
+
+#[test]
+fn a_scenario_is_shown_to_everyone() {
+    let bytes = base_with(&[("data.scenarioAdd", json!({"name": "High", "changing": "A1:A2", "values": [100, 200]}))]);
+    let mut room = Room::with(2, bytes, None);
+    shared(&mut room, "data.scenarioShow", json!({"name": "High"}), None);
+    assert_eq!(value(&room, 1, "A2"), Value::Number(200.0));
+}
+
+#[test]
+fn analysis_to_a_new_sheet_is_still_refused_and_put_back() {
+    let mut room = Room::new(2);
+    let (before, seq) = (room.finger(0), room.relay.seq());
+    let sheets = room.wb(0).sheets.len();
+    // The command runs (it is shared when it writes cells); a new sheet is not shared yet.
+    let _ = room.run(0, "data.analysisToolPak", json!({"tool": "descriptive", "range": "A1:A8", "newSheet": "Stats"}));
+    room.settle();
+    assert_eq!(room.wb(0).sheets.len(), sheets, "the new sheet was taken back");
+    assert_eq!(room.finger(0), before);
+    assert!(room.notices_of(0).iter().any(|n| n == NOT_YET_TEXT), "the user is told: {:?}", room.notices_of(0));
+    assert_eq!(room.relay.seq(), seq, "nothing was sent");
+}
+
+#[test]
+fn solver_model_written_to_cells_is_shared() {
+    let mut room = Room::new(2);
+    let model = json!({"objective": "B1", "goal": "max", "variables": "A1:A2", "constraints": ["A1 <= 10"]});
+    shared(&mut room, "data.solverSaveModel", json!({"to": "H1", "model": model}), None);
+    assert!(room.wb(1).sheet(0).unwrap().cell(a1("H1")).and_then(|c| c.formula.clone()).is_some());
+}
+
+#[test]
+fn checkboxes_are_shared() {
+    let mut room = Room::new(2);
+    shared(&mut room, "insert.checkbox", json!({"range": "E1:E3"}), None);
+    assert_eq!(value(&room, 1, "E2"), Value::Bool(false));
+    shared(&mut room, "cell.toggleCheckbox", json!({"cell": "E2"}), None);
+    assert_eq!(value(&room, 1, "E2"), Value::Bool(true));
+}
+
+#[test]
+fn insert_symbol_and_names_are_shared() {
+    let bytes = base_with(&[("formulas.defineName", json!({"name": "Total", "refersTo": "=Sheet1!$A$1:$A$8"}))]);
+    let mut room = Room::with(2, bytes, None);
+    room.select(0, "C1");
+    shared(&mut room, "insert.symbol", json!({"char": "€"}), None);
+    assert_eq!(value(&room, 1, "C1"), Value::Text("xx 0€".into()));
+    shared(&mut room, "formulas.pasteName", json!({"list": true, "at": "E1"}), None);
+    assert_eq!(value(&room, 1, "E1"), Value::Text("Total".into()));
+    // These only ask the window to edit a cell: allowed, nothing is sent until the edit is entered.
+    let seq = room.relay.seq();
+    for (id, p) in [
+        ("formulas.insertFunction", json!({"name": "SUM"})),
+        ("formulas.useInFormula", json!({"name": "Total"})),
+        ("formulas.pasteName", json!({"name": "Total"})),
+    ] {
+        assert!(matches!(room.run(0, id, p), Ok(Ran::Done(_))), "{id} runs");
+    }
+    room.settle();
+    assert_eq!(room.relay.seq(), seq, "nothing was sent");
+}
+
+#[test]
+fn drag_and_drop_is_shared() {
+    let mut room = Room::new(2);
+    shared(&mut room, "range.move", json!({"range": "A1:A2", "to": "F1"}), None);
+    assert_eq!(value(&room, 1, "F2"), Value::Number(2.0));
+    assert_eq!(value(&room, 1, "A1"), Value::Empty);
+    let sum = room.wb(1).sheet(0).unwrap().cell(a1("B1")).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(value(&room, 1, "B1"), Value::Number(33.0), "=SUM(A1:A8) lost A1:A2 to F1:F2: {}", sum.text);
+}
+
+#[test]
+fn inserting_and_deleting_cells_with_a_shift_is_shared() {
+    let mut room = Room::new(2);
+    shared(&mut room, "home.insertCells", json!({"range": "A2:A3", "shift": "down"}), None);
+    assert_eq!(value(&room, 1, "A4"), Value::Number(2.0));
+    assert_eq!(value(&room, 1, "C2"), Value::Text("xx 1".into()), "other columns stay");
+    shared(&mut room, "home.deleteCells", json!({"range": "A2:A3", "shift": "up"}), None);
+    assert_eq!(value(&room, 1, "A2"), Value::Number(2.0));
+    shared(&mut room, "home.insertCells", json!({"range": "A1", "shift": "right"}), None);
+    assert_eq!(value(&room, 1, "B1"), Value::Number(1.0));
+    shared(&mut room, "home.deleteCells", json!({"range": "A1", "shift": "left"}), None);
+    assert_eq!(value(&room, 1, "A1"), Value::Number(1.0));
+    // References follow the cells they name.
+    assert_eq!(value(&room, 1, "B1"), Value::Number(36.0));
+}
+
+/// Shift a whole row or column: the structure lock, like Insert Rows.
+fn ordered(room: &mut Room, id: &str, params: Json) {
+    room.run(1, "cell.set", json!({"cell": "J20", "input": "bob was here"})).unwrap();
+    let before = room.finger(0);
+    assert_eq!(room.run(0, id, params), Ok(Ran::Queued), "{id} waits for the lock");
+    assert_eq!(room.finger(0), before, "{id}: nothing runs before the lock is granted");
+    room.settle();
+    assert_converged(room, id);
+    assert!(room.notices_of(0).iter().all(|n| n != NOT_YET_TEXT), "{id} was refused: {:?}", room.notices_of(0));
+    assert_ne!(room.finger(0), before, "{id} changed the workbook");
+}
+
+#[test]
+fn whole_row_and_column_shifts_go_through_the_lock() {
+    let mut room = Room::new(2);
+    ordered(&mut room, "home.insertCells", json!({"range": "A3:B4", "shift": "row"}));
+    assert_eq!(value(&room, 1, "A5"), Value::Number(3.0), "two whole rows went in");
+    assert_eq!(value(&room, 1, "C5"), Value::Text("xx 2".into()));
+    ordered(&mut room, "home.deleteCells", json!({"range": "A3:A4", "shift": "entireRow"}));
+    assert_eq!(value(&room, 1, "A3"), Value::Number(3.0));
+    ordered(&mut room, "home.insertCells", json!({"range": "B1", "shift": "column"}));
+    assert_eq!(value(&room, 1, "D1"), Value::Text("xx 0".into()));
+    ordered(&mut room, "home.deleteCells", json!({"range": "B1", "shift": "column"}));
+    assert_eq!(value(&room, 1, "C1"), Value::Text("xx 0".into()));
+    // Undo of a routed edit goes through the lock as well.
+    room.run(0, "edit.undo", json!({})).unwrap();
+    room.settle();
+    assert_converged(&room, "undo");
+    assert_eq!(value(&room, 1, "D1"), Value::Text("xx 0".into()));
+}
+
+#[test]
+fn insert_copied_cells_is_shared() {
+    let mut room = Room::new(2);
+    room.run(0, "edit.copy", json!({"range": "A1:A2"})).unwrap();
+    shared(&mut room, "home.insertCopiedCells", json!({"at": "C3", "shift": "down"}), None);
+    assert_eq!(value(&room, 1, "C3"), Value::Number(1.0));
+    assert_eq!(value(&room, 1, "C5"), Value::Text("xx 2".into()), "the column moved down");
+    // Whole rows: inserted rows, through the lock.
+    room.run(0, "edit.copy", json!({"range": "2:3"})).unwrap();
+    ordered(&mut room, "home.insertCopiedCells", json!({"at": "A6"}));
+    assert_eq!(value(&room, 1, "A6"), Value::Number(2.0));
+    assert_eq!(value(&room, 1, "A8"), Value::Number(6.0), "the rows below moved down");
+}
+
+#[test]
+fn a_linked_slider_is_shared_through_its_cell() {
+    let bytes = base_with(&[("insert.slider", json!({"at": "E2", "link": "$E$1", "min": 0, "max": 100}))]);
+    let mut room = Room::with(2, bytes, None);
+    let id = room.wb(0).sheet(0).unwrap().controls[0].id;
+    shared(&mut room, "control.setValue", json!({"id": id, "value": 40}), None);
+    assert_eq!(value(&room, 1, "E1"), Value::Number(40.0));
+    assert_eq!(room.wb(1).sheet(0).unwrap().controls[0].value, 40, "the other window's slider follows its cell");
+}
+
+#[test]
+fn opening_an_internal_link_is_local() {
+    let bytes = base_with(&[("insert.link", json!({"cell": "E1", "target": "Sheet1!C5", "text": "go"}))]);
+    let mut room = Room::with(2, bytes, None);
+    let seq = room.relay.seq();
+    assert!(matches!(room.run(0, "link.open", json!({"cell": "E1"})), Ok(Ran::Done(_))));
+    room.settle();
+    assert_eq!(room.relay.seq(), seq, "nothing was sent");
+    assert_eq!(room.peers[0].session.active().unwrap().selection.active, a1("C5"));
+}
+
+#[test]
+fn a_formula_with_the_base_text_names_the_cells_it_shows() {
+    // After a row went in above row 8, `=SUM(A1:A8)` no longer names the base file's A1:A8. Typed
+    // (or left so by a shift of cells) it must be written, not taken for the base file's formula.
+    for (id, params) in [("cell.set", json!({"cell": "B1", "input": "=SUM(A1:A8)"})), ("home.deleteCells", json!({"range": "A6", "shift": "up"}))] {
+        let mut room = Room::new(2);
+        room.run(1, "home.insertRows", json!({"rows": "2:2"})).unwrap();
+        room.settle();
+        room.run(0, id, params).unwrap();
+        room.settle();
+        assert_converged(&room, id);
+        let f = room.wb(1).sheet(0).unwrap().cell(a1("B1")).and_then(|c| c.formula.clone()).unwrap();
+        assert_eq!(f.text, "SUM(A1:A8)", "{id}");
+        // Another row going in keeps the range on the same cells everywhere.
+        room.run(1, "home.insertRows", json!({"rows": "2:2"})).unwrap();
+        room.settle();
+        assert_converged(&room, id);
+    }
+}
+
+#[test]
+fn a_cell_shift_racing_a_row_insert_converges() {
+    for row in 1..=9 {
+        for (id, params) in [
+            ("home.deleteCells", json!({"range": "A6", "shift": "up"})),
+            ("home.insertCells", json!({"range": "A3", "shift": "down"})),
+            ("data.removeDuplicates", json!({"range": "A1:A8", "header": false})),
+            ("data.sortDescending", json!({"range": "A1:C8", "column": "A"})),
+            ("range.move", json!({"range": "A2", "to": "E5"})),
+        ] {
+            let mut room = Room::new(2);
+            room.run(1, "home.insertRows", json!({"rows": "2:2"})).unwrap();
+            room.settle();
+            room.run(1, "home.insertRows", json!({"rows": format!("{row}:{row}")})).unwrap();
+            room.run(0, id, params).unwrap();
+            room.settle();
+            assert_converged(&room, &format!("{id} against a row inserted at {row}"));
+        }
+    }
+}
+
+/// A random mix of the G0 commands with the ones that were free before, from two to four peers.
+fn mix(rng: &mut Rng) -> (&'static str, Json) {
+    let cell = |rng: &mut Rng| format!("{}{}", ['A', 'B', 'C', 'D', 'E'][rng.below(5)], 1 + rng.below(8));
+    match rng.below(10) {
+        0 => ("cell.set", json!({"cell": cell(rng), "input": format!("{}", rng.below(100))})),
+        1 => ("data.sortAscending", json!({"range": "A1:C8", "column": "A"})),
+        2 => ("data.sortDescending", json!({"range": "A1:C8", "column": "C"})),
+        3 => ("home.insertCells", json!({"range": cell(rng), "shift": if rng.chance(50) { "down" } else { "right" }})),
+        4 => ("home.deleteCells", json!({"range": cell(rng), "shift": if rng.chance(50) { "up" } else { "left" }})),
+        5 => ("range.move", json!({"range": cell(rng), "to": cell(rng), "overwrite": true})),
+        6 => ("data.removeDuplicates", json!({"range": "A1:A8", "header": false})),
+        7 => ("home.bold", json!({"range": cell(rng)})),
+        8 => ("insert.checkbox", json!({"range": cell(rng)})),
+        _ => ("home.insertRows", json!({"rows": format!("{0}:{0}", 1 + rng.below(8))})),
+    }
+}
+
+#[test]
+fn g0_commands_mixed_converge() {
+    for seed in seeds_or(12) {
+        for peers in [2, 4] {
+            let mut rng = Rng(seed ^ ((peers as u64) << 40));
+            let mut room = Room::new(peers);
+            for _ in 0..30 {
+                let who = rng.below(peers);
+                let (id, p) = mix(&mut rng);
+                match room.run(who, id, p) {
+                    Ok(_) => {}
+                    Err(e) => assert_ne!(e, NOT_YET_TEXT, "seed {seed}: {id} is shared"),
+                }
+                for i in 0..peers {
+                    if rng.chance(50) {
+                        room.pump(i);
+                    }
+                }
+            }
+            room.settle();
+            let what = format!("seed {seed}, {peers} peers");
+            let first = room.finger(0);
+            for i in 1..peers {
+                let other = room.finger(i);
+                assert!(first == other, "{what}: peers 0 and {i} differ\n{}", diff(&first, &other));
+            }
+            let state = room.replica_state(0);
+            let base = room.base();
+            let source = volatile_for(&base, &state).unwrap();
+            let oracle = workbook_from_state(&base, &state, Some(source)).unwrap();
+            let want = finger(&oracle);
+            assert!(first == want, "{what}: the peers differ from base plus state\n{}", diff(&first, &want));
+        }
+    }
+}

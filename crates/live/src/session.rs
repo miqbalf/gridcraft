@@ -553,15 +553,20 @@ impl<H: Hub> GridLive<H> {
         }
     }
 
-    /// The gate: LOCAL and FREE commands run now; an ORDERED one waits for the lock (G9: refused
-    /// for now); anything else is refused with [`NOT_YET_TEXT`], and the workbook is untouched.
+    /// The gate: LOCAL and FREE commands run now; an ORDERED one waits for the lock, as does a
+    /// FREE one that changes whole rows or columns ([`crate::ordered::routed`]); anything else is
+    /// refused with [`NOT_YET_TEXT`], and the workbook is untouched.
     ///
     /// # Errors
     /// The refusal, or the command's own error, as text for the user.
     pub fn run(&mut self, session: &mut Session, id: &str, params: Json) -> Result<Ran, String> {
         // A reset the app's hook did not see: a stale undo must not run on the rebuilt sheet.
         self.map.clear_undo_for_resets();
-        match class(id) {
+        // A command that changes whole rows or columns with these parameters (or this
+        // clipboard) is carried by the ordered command named here, through the lock.
+        let routed = crate::ordered::routed(session, id, &params);
+        let class = if routed.is_some() { Class::Ordered } else { class(id) };
+        match class {
             Class::Local => {
                 self.activate(session)?;
                 if matches!(id, "file.close" | "window.close") {
@@ -578,19 +583,25 @@ impl<H: Hub> GridLive<H> {
                 if !self.core.editable() {
                     return Err(self.core.not_editable());
                 }
-                let done = session.execute(id, params).map_err(|e| e.to_string())?;
-                if id == "formulas.calculateNow" {
-                    self.core.queue().push(GridEdit::CalculateNow);
+                // Rows or columns a free command inserted or deleted would go out unordered:
+                // the mapping refuses them while this is set.
+                self.map.free_run = true;
+                let done = session.execute(id, params);
+                if done.is_ok() {
+                    if id == "formulas.calculateNow" {
+                        self.core.queue().push(GridEdit::CalculateNow);
+                    }
+                    self.flush(session);
                 }
-                self.flush(session);
-                Ok(Ran::Done(done))
+                self.map.free_run = false;
+                Ok(Ran::Done(done.map_err(|e| e.to_string())?))
             }
             Class::Ordered => {
                 self.activate(session)?;
                 if !self.core.editable() {
                     return Err(self.core.not_editable());
                 }
-                let pending = request(session, &self.map.layout, id, &params)?;
+                let pending = request(session, &self.map.layout, routed.unwrap_or(id), &params)?;
                 self.enqueue(pending)
             }
             Class::NotYet => Err(NOT_YET_TEXT.to_owned()),

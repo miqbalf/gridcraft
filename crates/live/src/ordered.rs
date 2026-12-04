@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_collab::{ClientMsg, Hub, ServerMsg};
-use gridcraft_core::RangeRef;
+use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_engine::Session;
 use gridcraft_formula::ids::Lookup;
 use serde_json::{Value as Json, json};
@@ -54,7 +54,8 @@ pub(crate) struct Slot {
 /// An ordered edit waiting for the lock.
 #[derive(Clone, Debug)]
 pub(crate) struct Pending {
-    /// The command id (`home.insertRows` and its kin); empty for an undelete.
+    /// The command id (`home.insertRows` and its kin, `home.insertCopiedCells`); empty for an
+    /// undelete.
     pub command: String,
     /// The lines the command names: for an insert the line the new ones go before, for a delete
     /// every line to delete.
@@ -77,6 +78,49 @@ fn axis_of(command: &str) -> Option<(AxisKind, bool)> {
     }
 }
 
+/// Insert Copied Cells: ordered when what was copied is whole rows or columns.
+const INSERT_COPIED: &str = "home.insertCopiedCells";
+
+/// The ordered command that carries `command` when, with these parameters, it changes whole rows
+/// or columns: Insert or Delete Cells with a whole-row or whole-column shift is Insert or Delete
+/// Rows (Columns), and Insert Copied Cells of copied rows or columns inserts lines. `None` when
+/// it is a free edit (cells shifted within their rows or columns).
+pub(crate) fn routed(session: &Session, command: &str, params: &Json) -> Option<&'static str> {
+    let shift = params.get("shift").and_then(Json::as_str);
+    match (command, shift) {
+        ("home.insertCells", Some("row" | "entireRow")) => Some("home.insertRows"),
+        ("home.insertCells", Some("column" | "entireColumn")) => Some("home.insertColumns"),
+        ("home.deleteCells", Some("row" | "entireRow")) => Some("home.deleteRows"),
+        ("home.deleteCells", Some("column" | "entireColumn")) => Some("home.deleteColumns"),
+        (INSERT_COPIED, _) => {
+            let copied = session.clipboard.as_ref()?.selected;
+            (copied.is_full_rows() || copied.is_full_cols()).then_some(INSERT_COPIED)
+        }
+        _ => None,
+    }
+}
+
+/// Insert Copied Cells of whole rows or columns: the line the copy goes before, by id.
+fn request_copied(session: &Session, layout: &Layout, params: &Json) -> Result<Pending, String> {
+    let doc = session.active().ok_or_else(|| "no workbook".to_owned())?;
+    let copied = session.clipboard.as_ref().ok_or_else(|| "Nothing to paste.".to_owned())?.selected;
+    let axis = if copied.is_full_rows() { AxisKind::Rows } else { AxisKind::Cols };
+    let sheet = match params.get("sheet") {
+        Some(v) if v.is_u64() => v.as_u64().and_then(|i| usize::try_from(i).ok()).filter(|i| *i < doc.wb.sheets.len()),
+        Some(v) => v.as_str().and_then(|n| doc.wb.sheet_index(n)),
+        None => Some(doc.wb.active_sheet()),
+    }
+    .ok_or_else(|| "no such sheet".to_owned())?;
+    let sl = layout.sheets.get(sheet).ok_or_else(|| "no such sheet".to_owned())?;
+    let at = match params.get("at").and_then(Json::as_str) {
+        Some(t) => CellRef::parse(t.trim()).ok_or_else(|| format!("not a cell: {t}"))?,
+        None => doc.selection.current().start,
+    };
+    let pos = if axis == AxisKind::Rows { at.row } else { at.col };
+    let line = sl.axis(axis).id_at(pos).ok_or_else(|| "the change lies outside the worksheet".to_owned())?;
+    Ok(Pending { command: INSERT_COPIED.to_owned(), anchors: vec![Slot { sheet: sl.id, axis, line }], count: 0, undelete: None, undo: None })
+}
+
 fn parse_span(text: &str) -> Option<RangeRef> {
     let t = text.trim();
     RangeRef::parse(t).or_else(|| if t.contains(':') { None } else { RangeRef::parse(&format!("{t}:{t}")) })
@@ -89,6 +133,9 @@ fn span_of(r: RangeRef, axis: AxisKind) -> (u32, u32) {
 
 /// Reads what the command names (its parameters, else the selection) into a [`Pending`].
 pub(crate) fn request(session: &Session, layout: &Layout, command: &str, params: &Json) -> Result<Pending, String> {
+    if command == INSERT_COPIED {
+        return request_copied(session, layout, params);
+    }
     let (axis, insert) = axis_of(command).ok_or_else(|| "not an ordered command".to_owned())?;
     let doc = session.active().ok_or_else(|| "no workbook".to_owned())?;
     let sheet = match params.get("sheet") {
@@ -145,13 +192,17 @@ pub(crate) fn resolve(p: &Pending, layout: &Layout) -> Result<Json, String> {
     let sl = layout.sheets.get(i).ok_or_else(|| GONE_TEXT.to_owned())?;
     let axis = first.axis;
     let key = if axis == AxisKind::Rows { "rows" } else { "cols" };
-    if p.command.ends_with("insertRows") || p.command.ends_with("insertColumns") {
+    if p.command.ends_with("insertRows") || p.command.ends_with("insertColumns") || p.command == INSERT_COPIED {
         let at = match sl.axis(axis).pos_of(first.line) {
             Lookup::At(x) => x,
             Lookup::Deleted { after: Some(x), .. } => x,
             Lookup::Deleted { after: None, before: Some(x) } => x + 1,
             _ => return Err(GONE_TEXT.to_owned()),
         };
+        if p.command == INSERT_COPIED {
+            let cell = if axis == AxisKind::Rows { CellRef::new(at, 0) } else { CellRef::new(0, at) };
+            return Ok(json!({ "at": cell.a1(), "sheet": i }));
+        }
         let last = at.saturating_add(p.count.max(1) - 1);
         return Ok(json!({ key: name_of(axis, at, last), "sheet": i }));
     }
