@@ -193,6 +193,26 @@ fn data_range(s: &Session, p: &Json) -> Result<RangeRef> {
     Ok(current_region(sh, d.selection.active))
 }
 
+/// The sheet and range a range rewrite acts on, resolved from its parameters as the command
+/// resolves them (its `range`, else the table, the selection or the current region), read before
+/// it runs. Live editing names this range when it tells others of the rewrite. `None` for other
+/// commands, or when the parameters do not resolve.
+#[must_use]
+pub fn acted_range(s: &Session, command: &str, p: &Json) -> Option<(usize, RangeRef)> {
+    match command {
+        "data.sort" | "data.sortAscending" | "data.sortDescending" => Some((target_sheet(s, p).ok()?, data_range(s, p).ok()?)),
+        "data.removeDuplicates" | "table.removeDuplicates" => {
+            let sheet = target_sheet(s, p).ok()?;
+            let r = data_range(s, p).ok()?;
+            // As Remove Duplicates trims it: only the part with data.
+            let used = s.doc().ok()?.wb.sheet(sheet)?.used_range();
+            Some((sheet, used.and_then(|u| r.intersection(&u)).unwrap_or(RangeRef::cell(r.start))))
+        }
+        "data.textToColumns" | "home.insertCells" | "home.deleteCells" | "range.move" => Some((target_sheet(s, p).ok()?, target_range(s, p).ok()?)),
+        _ => None,
+    }
+}
+
 /// The sheet and range a data command works on: the sheet `sheet` or a `Sheet!` prefix on `range`
 /// names, else the active one. The selection belongs to the active sheet, so another sheet needs `range`.
 fn data_target(s: &Session, p: &Json, cmd: &str) -> Result<(usize, RangeRef)> {
