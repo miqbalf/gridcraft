@@ -324,10 +324,10 @@ impl<H: Hub> GridLive<H> {
             self.map.recent.clear();
         }
         let cut = session.clipboard.as_ref().is_some_and(|c| c.cut && c.doc_uid == self.map.doc);
-        let copying = session.clipboard.as_ref().is_some_and(|c| c.doc_uid == self.map.doc);
+        let copying = session.clipboard.as_ref().filter(|c| c.doc_uid == self.map.doc).map(crate::ordered::CopyId::of);
         if session.clipboard.is_some() {
             // Copied (again) since: an earlier end of copy mode is no longer what it holds.
-            self.map.copy_ended = false;
+            self.map.copy_ended = None;
         }
         let peers = {
             let mut app = GridApp { session, map: &mut self.map };
@@ -353,8 +353,8 @@ impl<H: Hub> GridLive<H> {
         }
         // Copy mode ended by those changes, not by the user: a waiting Insert Copied Cells
         // still runs from its copy.
-        if copying && session.clipboard.is_none() {
-            self.map.copy_ended = true;
+        if copying.is_some() && session.clipboard.is_none() {
+            self.map.copy_ended = copying;
         }
         self.drive_ordered(session);
         let now = self.now();
@@ -893,7 +893,9 @@ impl<H: Hub> GridLive<H> {
             self.core.queue().push(GridEdit::Undelete { sheet, axis, ids });
             self.flush(session);
         } else {
-            match crate::ordered::clipboard_kept(&p, session, &self.map.layout, self.map.copy_ended).and_then(|()| resolve(&p, &self.map.layout)) {
+            match crate::ordered::clipboard_kept(&p, session, &self.map.layout, self.map.copy_ended.as_ref())
+                .and_then(|()| resolve(&p, &self.map.layout))
+            {
                 Err(text) => self.map.notices.push(text),
                 Ok(params) => match session.execute(&p.command, params) {
                     Ok(_) => self.flush(session),

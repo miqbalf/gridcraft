@@ -412,12 +412,21 @@ fn race_typed(base: &[u8], id: &str, params: &Json, cell: &str) {
 /// [`race_typed`] with the rewriting peer's selection on `select` before it runs, as the UI
 /// leaves it (its parameters name no `range`).
 fn race_typed_from(base: &[u8], id: &str, params: &Json, select: Option<&str>, cell: &str) {
+    race_typed_after(base, &[], id, params, select, cell);
+}
+
+/// [`race_typed_from`] with `before` run by the rewriting peer first (a copy for Insert Copied
+/// Cells).
+fn race_typed_after(base: &[u8], before: &[(&str, Json)], id: &str, params: &Json, select: Option<&str>, cell: &str) {
     for (rewriter, typist) in [(0, 1), (1, 0)] {
         for order in ORDERS {
             let mut room = Room::with(2, base.to_vec(), None);
             let what = format!("{id} by peer {rewriter}, {cell} typed by peer {typist}, {order:?}");
             let text = format!("typed by {typist}");
             let typed = json!({"cell": cell, "input": text});
+            for (b, p) in before {
+                room.run(rewriter, b, p.clone()).unwrap();
+            }
             if let Some(at) = select {
                 room.select(rewriter, at);
             }
@@ -958,4 +967,36 @@ fn insert_copied_cells_is_dropped_when_its_source_rows_were_deleted_while_it_wai
     assert_converged(&room, "insert copied rows after their source went");
     assert!(room.notices_of(0).iter().any(|n| n == gridcraft_live::ordered::COPY_DELETED_TEXT), "{:?}", room.notices_of(0));
     assert_eq!(value(&room, 1, "A5"), Value::Number(6.0), "row 2 went and nothing was inserted");
+}
+
+#[test]
+fn insert_paste_of_a_copied_block_names_the_cells_it_shifts() {
+    // The Insert Paste dialog sends only `shift`: D1:D2 (formulas) go in at the selection, D4,
+    // and the formulas below move down past D7.
+    let base = base_with_formula_column();
+    let copy = [("edit.copy", json!({"range": "D1:D2"}))];
+    race_typed_after(&base, &copy, "home.insertCopiedCells", &json!({"shift": "down"}), Some("D4"), "D7");
+    race_typed_after(
+        &base_bytes(false),
+        &[("edit.copy", json!({"range": "A1:A2"}))],
+        "home.insertCopiedCells",
+        &json!({"shift": "right"}),
+        Some("A4"),
+        "C4",
+    );
+}
+
+#[test]
+fn insert_copied_cells_is_dropped_when_the_user_copied_again_and_that_copy_was_ended() {
+    let mut room = Room::new(2);
+    // Bob takes the lock first; his row insert ends Alice's copy mode while she waits. By then
+    // she copied something else, so it is that copy that ends, not the one she waits with.
+    assert_eq!(room.run(1, "home.insertRows", json!({"rows": "10:10"})), Ok(Ran::Queued));
+    room.run(0, "edit.copy", json!({"range": "2:3"})).unwrap();
+    assert_eq!(room.run(0, "home.insertCopiedCells", json!({"at": "A6"})), Ok(Ran::Queued));
+    room.run(0, "edit.copy", json!({"range": "5:5"})).unwrap();
+    room.settle();
+    assert_converged(&room, "insert copied rows after copying again");
+    assert!(room.notices_of(0).iter().any(|n| n == gridcraft_live::ordered::CLIPBOARD_CHANGED_TEXT), "{:?}", room.notices_of(0));
+    assert_eq!(value(&room, 1, "A6"), Value::Number(6.0), "nothing was inserted");
 }

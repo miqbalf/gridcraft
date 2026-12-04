@@ -86,9 +86,29 @@ impl std::fmt::Debug for Clip {
     }
 }
 
+/// Which copy a clipboard holds (its snapshot, sheet, range and file), cheap to keep.
+#[derive(Clone)]
+pub(crate) struct CopyId(Arc<gridcraft_model::Workbook>, usize, RangeRef, u64);
+
+impl CopyId {
+    pub(crate) fn of(c: &gridcraft_engine::Clipboard) -> CopyId {
+        CopyId(c.wb.clone(), c.sheet, c.selected, c.doc_uid)
+    }
+}
+
+impl std::fmt::Debug for CopyId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CopyId({} {} of {})", self.1, self.2.a1(), self.3)
+    }
+}
+
 impl Clip {
     fn is(&self, c: &gridcraft_engine::Clipboard) -> bool {
-        Arc::ptr_eq(&self.copy.wb, &c.wb) && self.copy.sheet == c.sheet && self.copy.selected == c.selected && self.copy.doc_uid == c.doc_uid
+        self.is_copy(&CopyId::of(c))
+    }
+
+    fn is_copy(&self, id: &CopyId) -> bool {
+        Arc::ptr_eq(&self.copy.wb, &id.0) && self.copy.sheet == id.1 && self.copy.selected == id.2 && self.copy.doc_uid == id.3
     }
 
     /// Whether every copied line of this file is still there.
@@ -113,14 +133,15 @@ pub const CUT_LINES_TEXT: &str =
     "Inserting cut rows or columns is not shared yet while editing live. Copy them and insert the copy, then delete the originals.";
 
 /// Puts back the copy an Insert Copied Cells waited with when another editor's row or column
-/// change ended copy mode while it waited (`ended_by_others`). `Err` is the text for the user
-/// when they copied something else or ended copy mode themselves meanwhile, or when the copied
-/// lines were deleted.
-pub(crate) fn clipboard_kept(p: &Pending, session: &mut Session, layout: &Layout, ended_by_others: bool) -> Result<(), String> {
+/// change ended copy mode on that very copy while it waited (`ended_by_others`: the copy their
+/// change ended). `Err` is the text for the user when they copied something else or ended copy
+/// mode themselves meanwhile, or when the copied lines were deleted.
+pub(crate) fn clipboard_kept(p: &Pending, session: &mut Session, layout: &Layout, ended_by_others: Option<&CopyId>) -> Result<(), String> {
     match (&p.clip, &session.clipboard) {
         (None, _) => Ok(()),
         (Some(clip), Some(c)) if clip.is(c) => Ok(()),
-        (Some(_), None) if !ended_by_others => Err(COPY_ENDED_TEXT.to_owned()),
+        (Some(_), None) if ended_by_others.is_none() => Err(COPY_ENDED_TEXT.to_owned()),
+        (Some(clip), None) if !ended_by_others.is_some_and(|id| clip.is_copy(id)) => Err(CLIPBOARD_CHANGED_TEXT.to_owned()),
         (Some(clip), None) if !clip.source_kept(layout) => Err(COPY_DELETED_TEXT.to_owned()),
         (Some(clip), None) => {
             session.clipboard = Some(clip.copy.clone());

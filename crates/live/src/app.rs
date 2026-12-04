@@ -98,8 +98,8 @@ pub(crate) struct Mapping {
     /// The range that free command acts on when its parameters name none, as the engine resolved
     /// it before the run: (sheet index, range).
     pub free_range: Option<(usize, RangeRef)>,
-    /// Another editor's change ended copy mode, and nothing was copied since.
-    pub copy_ended: bool,
+    /// The copy another editor's change ended (copy mode), if nothing was copied since.
+    pub copy_ended: Option<crate::ordered::CopyId>,
     /// Range rewrites racing edits ([`crate::clash`]).
     pub clash: crate::clash::Clashes,
     /// Range notices for the user: (the other person's uid, the sentence after their name).
@@ -243,7 +243,7 @@ impl Mapping {
             replay: None,
             free_run: None,
             free_range: None,
-            copy_ended: false,
+            copy_ended: None,
             clash: crate::clash::Clashes::default(),
             ranged: Vec::new(),
             cells_max: crate::local::CELLS_MAX,

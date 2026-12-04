@@ -112,7 +112,7 @@ pub(crate) fn areas_of(layout: &Layout, r: &EditReport, i: usize, acted: Option<
             }
             None => box_of(moved()).into_iter().collect(),
         },
-        "home.insertCells" | "home.deleteCells" => match range {
+        "home.insertCells" | "home.deleteCells" | "home.insertCopiedCells" => match range {
             Some(at) => {
                 let across = matches!(r.params.get("shift").and_then(Json::as_str), Some("right" | "left"));
                 let tail = box_of(cells.iter().copied().filter(|c| {
