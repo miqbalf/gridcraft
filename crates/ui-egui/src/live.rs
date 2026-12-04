@@ -160,16 +160,8 @@ struct Blocked {
 const MENU_COMMANDS: &[(&str, &str)] = &[
     ("Add Chart Element", "chart.addElement"),
     ("Column or Bar", "insert.chart"),
-    ("Date & Time", "formulas.insertFunction"),
-    ("Financial", "formulas.insertFunction"),
     ("Insert a picture", "insert.picture"),
-    ("Logical", "formulas.insertFunction"),
-    ("Lookup & Reference", "formulas.insertFunction"),
-    ("Math & Trig", "formulas.insertFunction"),
-    ("More Functions", "formulas.insertFunction"),
     ("Paper Size", "pageLayout.size"),
-    ("Recently Used", "formulas.insertFunction"),
-    ("Text", "formulas.insertFunction"),
     ("Hierarchy & more", "insert.chart"),
     ("Insert an equation, or pick one from the gallery", "insert.equation"),
     ("Insert an icon", "insert.icons"),
@@ -189,9 +181,7 @@ const MENU_COMMANDS: &[(&str, &str)] = &[
     ("Print Area", "pageLayout.printArea"),
     ("Shapes", "insert.shape"),
     ("Sparklines", "insert.sparkline"),
-    ("Symbol", "insert.symbol"),
     ("Themes", "pageLayout.theme"),
-    ("Use in Formula", "formulas.useInFormula"),
 ];
 
 /// Split buttons whose main part runs a refused command while the menu under the arrow holds other
@@ -219,7 +209,25 @@ const PER_ITEM_TIPS: &[&str] = &[
 ];
 
 /// Dropdowns and galleries that run no command the gate refuses (dialogs, pickers).
-const OPEN_TIPS: &[&str] = &["AutoSum", "Borders", "Cell Styles", "Error Checking", "Fill Color", "Font Color", "Switch Windows"];
+const OPEN_TIPS: &[&str] = &[
+    "AutoSum",
+    "Borders",
+    "Cell Styles",
+    "Date & Time",
+    "Error Checking",
+    "Fill Color",
+    "Financial",
+    "Font Color",
+    "Logical",
+    "Lookup & Reference",
+    "Math & Trig",
+    "More Functions",
+    "Recently Used",
+    "Switch Windows",
+    "Symbol",
+    "Text",
+    "Use in Formula",
+];
 
 const SEEN_MENUS_ID: &str = "gridcraft.live.menus-seen";
 

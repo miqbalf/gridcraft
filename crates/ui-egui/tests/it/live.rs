@@ -339,8 +339,8 @@ fn gated_command_is_greyed_with_the_reason() {
     let mut h = harness(app);
     h.state_mut().ui.ribbon_tab = "Data".into();
     settle(&mut rig, &mut h);
-    assert!(h.state().live_gates("data.removeDuplicates"), "the gate refuses it");
-    let button = h.get_by_label("Remove Duplicates");
+    assert!(h.state().live_gates("data.subtotal"), "the gate refuses it");
+    let button = h.get_by_label("Subtotal");
     assert!(button.accesskit_node().is_disabled(), "greyed");
     // A command the session shares stays enabled.
     h.state_mut().ui.ribbon_tab = "Home".into();
@@ -349,13 +349,16 @@ fn gated_command_is_greyed_with_the_reason() {
     // The reason shows as the tooltip of the greyed button.
     h.state_mut().ui.ribbon_tab = "Data".into();
     settle(&mut rig, &mut h);
-    h.get_by_label("Remove Duplicates").hover();
+    h.get_by_label("Subtotal").hover();
     for _ in 0..6 {
         h.step();
     }
     h.get_by_label_contains(gridcraft_live::NOT_YET_TEXT);
+    // A Data command the session shares (G0) is not greyed.
+    assert!(!h.state().live_gates("data.removeDuplicates"));
+    assert!(!h.get_by_label("Remove Duplicates").accesskit_node().is_disabled());
     // The refusal says why.
-    let err = h.state_mut().run("data.removeDuplicates", json!({})).expect_err("refused");
+    let err = h.state_mut().run("data.subtotal", json!({})).expect_err("refused");
     assert!(err.contains(gridcraft_live::NOT_YET_TEXT), "{err}");
 }
 
@@ -738,7 +741,7 @@ fn the_remaining_galleries_and_one_sided_menus_are_greyed_or_left_usable_as_they
 }
 
 #[test]
-fn a_key_tip_does_not_open_the_gallery_of_a_greyed_control() {
+fn a_key_tip_opens_the_symbol_gallery_while_live() {
     // Without live editing the key tip opens the Symbol gallery ...
     let mut h = harness(crate::common::prepare(SheetApp::new(Session::new(), Services::default())));
     h.state_mut().ui.ribbon_tab = "Insert".into();
@@ -748,17 +751,20 @@ fn a_key_tip_does_not_open_the_gallery_of_a_greyed_control() {
         h.step();
     }
     assert!(h.query_by_label("\u{20ac}").is_some(), "the gallery opened");
-    // ... and while editing live (where Symbol is refused) it shows the reason instead.
+    // ... and while editing live too: Insert Symbol writes a cell, which the session shares (G0).
+    // (A greyed control's key tip shows the reason instead: `popup_command`. While live, no
+    // gallery opened by a key tip runs a refused command any more.)
     let (mut rig, app) = rig(Access::Edit);
     let mut h = harness(app);
     h.state_mut().ui.ribbon_tab = "Insert".into();
     settle(&mut rig, &mut h);
+    assert!(!h.state().live_gates("insert.symbol"));
     h.state_mut().ui.keytip_invoke_next = Some("insert.symbol");
     for _ in 0..4 {
         h.step();
     }
-    assert!(h.query_by_label("\u{20ac}").is_none(), "the gallery stayed shut");
-    assert!(notice_text(h.state()).contains(gridcraft_live::NOT_YET_TEXT), "{:?}", notice_text(h.state()));
+    assert!(h.query_by_label("\u{20ac}").is_some(), "the gallery opened");
+    assert!(!notice_text(h.state()).contains(gridcraft_live::NOT_YET_TEXT), "{:?}", notice_text(h.state()));
 }
 
 // --- unmerged copies --------------------------------------------------------------------------
