@@ -1014,3 +1014,41 @@ fn a_lock_report_that_comes_before_the_refusal_is_not_told_as_kept() {
     }
     same_everywhere(&room, "lock report before the refusal");
 }
+
+/// The resend hole (collab-craft 12300bd, the hotfix/resend-hole release). Alice sets D5 three
+/// times, each set following the one before. The relay refuses the first for now, orders the
+/// second alone, and refuses the third for now. The retry sends the first and third again:
+/// merged into one update, they had a hole where the second sits, and every other peer held the
+/// second (it waits on the first) and the merge (it waits on the second) for good. Sent apart,
+/// every peer, and one that joins later, shows the third value.
+#[test]
+fn a_retry_across_a_hole_in_own_clocks_reaches_every_peer() {
+    let mut room = Room::new(3);
+    for (k, input) in ["one", "two", "three"].into_iter().enumerate() {
+        if k != 1 {
+            room.relay.refuse_next_submits(1);
+        }
+        room.run(0, "cell.set", json!({"cell": "D5", "input": input})).unwrap();
+        room.pump(0);
+    }
+    let want = Value::Text("three".into());
+    // A refused submit goes again on wall time (collab-craft `RETRY_FIRST`, 250 ms).
+    for _ in 0..40 {
+        room.settle();
+        let agreed = (0..room.peers.len()).all(|i| value_at(&room, i, "D5") == want);
+        if agreed && room.peers[0].live.core().live().unconfirmed_edits() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(room.peers[0].live.core().live().unconfirmed_edits(), 0, "Alice still owes edits");
+    for i in 0..room.peers.len() {
+        assert_eq!(value_at(&room, i, "D5"), want, "peer {i} is behind");
+    }
+    same_everywhere(&room, "a retry across a hole");
+    room.join("Dan", Access::Edit, None);
+    room.settle();
+    assert_eq!(value_at(&room, 3, "D5"), want, "a later joiner is behind");
+    same_everywhere(&room, "a later joiner after a retry across a hole");
+    room.assert_all_live("a retry across a hole");
+}
