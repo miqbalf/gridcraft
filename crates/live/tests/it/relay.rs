@@ -642,8 +642,8 @@ async fn step_client(relay: &str, secret: &str, room: &str, uid: &str, file: &[u
 /// document service's own session (`GridWorkerLive`, as `gridcraft-cli live-worker` runs it,
 /// naming `step`): the step reaches the other editor and a late joiner from the relay's state,
 /// and the workbook the service saves (`workbook_from_state` of its checkpoint, the worker's
-/// save path) holds it. An editor of an older build in the room turns steps off with the
-/// older-editor text.
+/// save path) holds it. Once the room holds steps, an editor of an older build is refused at
+/// the join with the update text, and steps stay on for the others.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs relay"]
 async fn a_step_through_the_relay_reaches_everyone_and_the_saved_file() {
@@ -687,18 +687,24 @@ async fn a_step_through_the_relay_reaches_everyone_and_the_saved_file() {
     let state = worker.core_mut().checkpoint().expect("a checkpoint");
     let saved = workbook_from_state(worker.base(), &state, None).unwrap();
     assert!(whole_of(&saved) == whole_of(cs[0].wb()), "the saved workbook differs:\n{}", diff(&whole_of(cs[0].wb()), &whole_of(&saved)));
-    // An editor of an older build (another full schema string, no `steps`): admitted, steps off.
+    // An editor of an older build (the r2 schema, no `steps`), once the room holds steps: refused
+    // at the join with the update text (owner decision, round 2). Its window still opens the
+    // file and says why it is not live.
     let old_token = ticket_with(&secret, &room, "olga", &format!("olga-{}", now()), 7);
     let old_schema = schema().replace(&format!("_r{}_", gridcraft_live::LIVE_REVISION), "_r2_");
-    let mut old = NativeHub::connect_as(&relay, &old_token, None, Some(&old_schema)).await.expect("an older build is let in");
+    let old_hub = NativeHub::connect_as(&relay, &old_token, None, Some(&old_schema)).await.expect("the socket opens");
+    let mut s = Session::new();
+    let mut olga = GridLive::start(old_hub, &format!("doc:{room}"), &fb, Access::Edit, "olga", &mut s).expect("the file opens");
     let end = mono() + Duration::from_secs(20);
-    while cs[0].live.steps_refusal().as_deref() != Some(gridcraft_live::STEP_OLD_PEER_TEXT) {
+    while !matches!(olga.status(), LiveStatus::Refused(_)) {
+        olga.pump(&mut s);
         worker.pump();
         pump_all(&mut cs);
-        assert!(mono() < end, "steps stayed on beside an older build: {:?}", cs[0].live.steps_refusal());
+        assert!(mono() < end, "the older editor was not refused: {:?}", olga.status());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // (Steps coming back when it leaves is the relay's room test; a closed native link is
-    // released only after the relay's reconnect grace.)
-    old.close();
+    let told = "This file was changed with a newer udinCraft. Update udinCraft to edit it live.";
+    assert!(matches!(olga.status(), LiveStatus::Refused(t) if t == told), "{:?}", olga.status());
+    assert!(s.active().is_some_and(|d| d.wb.sheet(0).is_some()), "the file is still open in the older window");
+    assert!(cs[0].live.steps_refusal().is_none(), "steps stay on for the others");
 }
