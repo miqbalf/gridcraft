@@ -662,8 +662,10 @@ impl<H: Hub> GridLive<H> {
         }
     }
 
-    /// Why a step cannot be asked for now, as the text for the person; `None` when it can.
-    fn steps_refusal(&self) -> Option<String> {
+    /// Why a step command cannot be asked for now, as the text for the person (the greyed
+    /// control's tooltip); `None` when it can.
+    #[must_use]
+    pub fn steps_refusal(&self) -> Option<String> {
         if !self.core.editable() {
             return Some(self.core.not_editable());
         }

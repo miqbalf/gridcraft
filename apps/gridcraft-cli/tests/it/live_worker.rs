@@ -356,3 +356,44 @@ fn save_refuses_when_the_session_ended() {
     let refused = rig.doc().save(&state, FILE).unwrap_err();
     assert!(refused.starts_with("not saved"), "a session that ended never writes the file: {refused}");
 }
+
+/// Exclusive steps: the worker announces `step` (unless switched off) and the file it saves
+/// holds what the steps changed outside the cells (merges, a new tab, a name).
+#[test]
+fn the_worker_saves_exclusive_steps() {
+    use craft_live_worker::{StepSettings, announced_caps};
+    assert!(GridService.saves_steps());
+    assert_eq!(GridService.schema(), gridcraft_live::schema());
+    assert!(announced_caps(&GridService, &StepSettings::default()).iter().any(|c| c == craft_collab::CAP_STEP));
+    let off = StepSettings::from_values(Some("off"), None).unwrap();
+    assert!(!announced_caps(&GridService, &off).iter().any(|c| c == craft_collab::CAP_STEP), "the kill switch takes `step` away");
+
+    let bytes = base_bytes(|_| {});
+    let relay = MemRelay::with_steps();
+    let mut rig = Rig { relay, peers: Vec::new(), doc: None, bytes: bytes.clone() };
+    let hub = rig.relay.connect_with_caps(SERVICE_UID, "Document service", true, &["step"]);
+    rig.doc = Some(GridService.open(hub, ROOM, FILE, &bytes).unwrap());
+    for name in ["alice", "bob"] {
+        let hub = rig.relay.connect_with_caps(name, name, true, &["steps"]);
+        let mut session = Session::new();
+        let base = BaseFile { bytes: &bytes, name: FILE, expected_sha256: None };
+        let live = GridLive::start(hub, ROOM, &base, Access::Edit, name, &mut session).unwrap();
+        rig.peers.push(Peer { live, session });
+    }
+    rig.settle();
+    rig.run("home.mergeCells", json!({"range": "A1:B2"}));
+    rig.run_on(1, "home.insertSheet", json!({"name": "Notes"}));
+    rig.run("formulas.defineName", json!({"name": "Total", "refersTo": "=Sheet1!$A$1:$A$8"}));
+    rig.run("home.insertRows", json!({"rows": "1:1"}));
+    rig.run_on(1, "cell.set", json!({"cell": "Notes!A1", "input": "kept"}));
+    let saved = rig.saved();
+    let (reopened, _) = io::open_bytes(FILE, &saved).unwrap();
+    let live = rig.wb_of(1);
+    assert_eq!(reopened.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), live.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+    assert_eq!(reopened.sheet(0).unwrap().merges, live.sheet(0).unwrap().merges, "the merge moved with the row insert");
+    assert_eq!(reopened.sheet(0).unwrap().merges.len(), 1);
+    assert!(reopened.names.iter().any(|n| n.name == "Total"), "the name is in the file");
+    let notes = reopened.sheet_index("Notes").unwrap();
+    assert!(reopened.sheet(notes).unwrap().cell(CellRef::new(0, 0)).is_some(), "the new tab's cell is in the file");
+    rig.assert_saved_equals_peers("after steps");
+}

@@ -383,7 +383,7 @@ fn status_line_names_the_lock_holder_while_waiting() {
     settle(&mut rig, &mut h);
     // A third window holds the structure lock and never lets go.
     let mut holder = rig.relay.connect("dan", "Dan", true);
-    holder.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).expect("sends");
+    holder.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).expect("sends");
     settle(&mut rig, &mut h);
     h.state_mut().run("home.insertRows", json!({"rows": "2:2"})).expect("queued behind the lock");
     settle(&mut rig, &mut h);
@@ -900,7 +900,7 @@ fn a_run_taken_back_is_offered_on_its_own_notice_and_never_saved_unasked() {
     h.state_mut().run("home.insertRows", json!({"rows": "3:3"})).expect("queued");
     rig.relay.lapse("grid/struct");
     let mut raw = rig.relay.connect("bob-raw", "Bob", true);
-    raw.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).expect("sent");
+    raw.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).expect("sent");
     settle(&mut rig, &mut h);
     h.state_mut().hand_over_copies(0.0);
     assert!(posted.borrow().is_empty(), "offered, not saved");

@@ -55,7 +55,9 @@ impl BgHub {
             let mut applied = applied;
             loop {
                 let ticket = shared.lock().map(|t| t.clone()).unwrap_or_default();
-                let attempt = NativeHub::connect_as(&relay, &ticket, applied.take(), schema.as_deref());
+                // The capabilities say this editor takes part in exclusive steps: without them
+                // the relay counts it as an older editor and steps pause for the whole room.
+                let attempt = NativeHub::connect_with_caps(&relay, &ticket, applied.take(), schema.as_deref(), crate::JOIN_CAPS);
                 tokio::select! {
                     _ = &mut stopped => return,
                     hub = attempt => match hub {

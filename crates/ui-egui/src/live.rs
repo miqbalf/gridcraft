@@ -153,6 +153,19 @@ struct Blocked {
     menus: Arc<BTreeSet<String>>,
     /// Split buttons whose main part runs a refused command but whose menu holds other things.
     mains: Arc<BTreeSet<String>>,
+    /// Why the room takes no exclusive steps now (an older editor in the file, no document
+    /// service), when it does not: the greyed controls' tooltip. The lists are made again when it
+    /// changes, so step commands come back as soon as the room takes steps.
+    why: Option<String>,
+}
+
+fn blocked_for(live: &Live) -> Blocked {
+    Blocked {
+        labels: Arc::new(blocked_names(live)),
+        menus: Arc::new(MENU_COMMANDS.iter().filter(|(_, id)| !live.allows(id)).map(|(tip, _)| (*tip).to_owned()).collect()),
+        mains: Arc::new(MAIN_COMMANDS.iter().filter(|(_, id)| !live.allows(id)).map(|(tip, _)| (*tip).to_owned()).collect()),
+        why: live.steps_refusal(),
+    }
 }
 
 /// The split buttons and menus whose command is not shared, by control name and the command id
@@ -304,11 +317,7 @@ impl LiveUi {
     #[must_use]
     pub fn new(live: Live) -> LiveUi {
         let doc = live.doc();
-        let blocked = Blocked {
-            labels: Arc::new(blocked_names(&live)),
-            menus: Arc::new(MENU_COMMANDS.iter().filter(|(_, id)| !live.allows(id)).map(|(tip, _)| (*tip).to_owned()).collect()),
-            mains: Arc::new(MAIN_COMMANDS.iter().filter(|(_, id)| !live.allows(id)).map(|(tip, _)| (*tip).to_owned()).collect()),
-        };
+        let blocked = blocked_for(&live);
         LiveUi {
             live,
             doc,
@@ -529,7 +538,8 @@ pub(crate) fn tip_main_blocked(ctx: &egui::Context, tip: &str) -> bool {
 
 /// The tooltip of a greyed control.
 pub(crate) fn blocked_tip(ctx: &egui::Context) -> String {
-    crate::i18n::current(ctx).tr(NOT_YET_TEXT).to_owned()
+    let why = ctx.data(|d| d.get_temp::<Blocked>(egui::Id::NULL.with(BLOCKED_ID))).and_then(|b| b.why);
+    crate::i18n::current(ctx).tr(why.as_deref().unwrap_or(NOT_YET_TEXT)).to_owned()
 }
 
 impl SheetApp {
@@ -899,6 +909,10 @@ impl SheetApp {
         self.room_keeps_saved(&lu);
         if lu.first_join && lu.joined_once() {
             lu.first_join = false;
+        }
+        // Steps come and go with the room (its document service, an older editor joining).
+        if lu.live.steps_refusal() != lu.blocked.why {
+            lu.blocked = blocked_for(&lu.live);
         }
         ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with(BLOCKED_ID), lu.blocked.clone()));
         // A name tag that is showing is due to go: wake up for it.

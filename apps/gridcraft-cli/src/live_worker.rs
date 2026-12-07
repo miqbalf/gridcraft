@@ -59,6 +59,20 @@ impl craft_live_worker::DocumentService for GridService {
         true
     }
 
+    /// The schema GridCraft's editors join with (`gridcraft_live::schema`), so the relay pins a
+    /// room to one build and revision and refuses a worker of another.
+    fn schema(&self) -> &str {
+        static SCHEMA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(gridcraft_live::schema)
+    }
+
+    /// The worker saves exclusive steps: its file is built by `workbook_from_state`, which lays
+    /// the room's `extras` (tabs, sheet parts, workbook settings) over the base. Whether `step`
+    /// is announced is the kill switch's (`--exclusive-steps`, `CRAFT_EXCLUSIVE_STEPS`).
+    fn saves_steps(&self) -> bool {
+        true
+    }
+
     fn open<H: Hub>(&self, hub: H, room: &str, file_name: &str, bytes: &[u8]) -> Result<GridDoc<H>, String> {
         // `RoomFiles::base` already checked the base against its hash.
         let base = BaseFile { bytes, name: file_name, expected_sha256: None };

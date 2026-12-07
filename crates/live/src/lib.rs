@@ -63,6 +63,11 @@ pub use unmerged::{RECOVERY_TEXT, TAKE_BACK_TEXTS, UNMERGED_TEXT, UnmergedCopy, 
 pub use volatile::LiveVolatile;
 pub use worker::{GridWorkerLive, SERVICE_RESYNC_TEXT};
 
+/// The capabilities every GridCraft editor names when it joins a room (desktop and web): it takes
+/// part in exclusive steps (`craft_collab::CAP_STEPS`). A join without them is an older editor,
+/// and steps pause for the room while one is in it (steps design row 18).
+pub const JOIN_CAPS: &[&str] = &[craft_collab::CAP_STEPS];
+
 /// Rows, for callers that name an axis without importing the formula crate.
 #[must_use]
 pub fn axis_kind_rows() -> AxisKind {

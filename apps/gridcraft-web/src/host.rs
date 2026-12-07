@@ -531,7 +531,7 @@ impl Live {
         let uid = crate::live_ticket::ticket_uid(message.ticket()).unwrap_or_else(|| "user".to_owned());
         let started = relay_on_page_host(&message.relay_url)
             .and_then(|()| {
-                craft_collab::web::WebHub::connect_as(&message.relay_url, message.ticket(), None, Some(&schema())).map_err(|e| e.to_string())
+                craft_collab::web::WebHub::connect_with_caps(&message.relay_url, message.ticket(), None, Some(&schema()), gridcraft_live::JOIN_CAPS).map_err(|e| e.to_string())
             })
             .and_then(|hub| {
                 let base = BaseFile { bytes, name: &message.file_name, expected_sha256: Some(hash) };
@@ -539,7 +539,7 @@ impl Live {
                 // and switches to it once it joined: the old ticket's expiry drops nothing.
                 let url = message.relay_url.clone();
                 let hub = DynHub::renewing(hub, move |r: &craft_collab::Reopen<'_>| {
-                    craft_collab::web::WebHub::connect_as(&url, r.ticket, r.applied, Some(&schema()))
+                    craft_collab::web::WebHub::connect_with_caps(&url, r.ticket, r.applied, Some(&schema()), gridcraft_live::JOIN_CAPS)
                 });
                 gridcraft_live::GridLive::start(hub, &message.room, &base, access, &uid, &mut app.session).map_err(|e| fail_text(&e))
             })
