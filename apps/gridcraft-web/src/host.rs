@@ -531,7 +531,8 @@ impl Live {
         let uid = crate::live_ticket::ticket_uid(message.ticket()).unwrap_or_else(|| "user".to_owned());
         let started = relay_on_page_host(&message.relay_url)
             .and_then(|()| {
-                craft_collab::web::WebHub::connect_with_caps(&message.relay_url, message.ticket(), None, Some(&schema()), gridcraft_live::JOIN_CAPS).map_err(|e| e.to_string())
+                craft_collab::web::WebHub::connect_with_caps(&message.relay_url, message.ticket(), None, Some(&schema()), gridcraft_live::JOIN_CAPS)
+                    .map_err(|e| e.to_string())
             })
             .and_then(|hub| {
                 let base = BaseFile { bytes, name: &message.file_name, expected_sha256: Some(hash) };
