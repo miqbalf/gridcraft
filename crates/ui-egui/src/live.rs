@@ -442,7 +442,7 @@ impl LiveUi {
     /// "Waiting for Bob's change…" while an ordered edit waits for another editor's lock.
     #[must_use]
     pub fn status_line(&self, lang: Language) -> Option<String> {
-        self.live.status_line().map(|line| lang.tr(&line).to_owned())
+        self.live.status_parts().map(|(text, name)| lang.tr_fill(text, &[("name", &name)]))
     }
 
     /// Queues a notice for the info bar; past [`QUEUE_MAX`] the oldest goes.
