@@ -51,7 +51,12 @@ fn now() -> u64 {
 
 /// A join ticket as the relay's signer makes it: `base64url(claims).base64url(HMAC-SHA256)`.
 fn ticket(secret: &str, room: &str, uid: &str, pid: &str) -> String {
-    let claims = json!({"rm": room, "uid": uid, "dsp": uid, "perm": 3, "exp": now() + 900, "pid": pid});
+    ticket_with(secret, room, uid, pid, 3)
+}
+
+/// [`ticket`] with the permission bits given: 7 is edit with the step right.
+fn ticket_with(secret: &str, room: &str, uid: &str, pid: &str, perm: u32) -> String {
+    let claims = json!({"rm": room, "uid": uid, "dsp": uid, "perm": perm, "exp": now() + 900, "pid": pid});
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(payload.as_bytes());
@@ -617,4 +622,83 @@ async fn an_old_revision_peer_is_refused() {
     // A second peer of this build is let in.
     cs.push(Client::join(&relay, &secret, &room, "bob", &file).await);
     until(&mut cs, 20, "both clients Live", all_live).await;
+}
+
+/// An editor that takes part in exclusive steps: its ticket carries the step right and its join
+/// names the schema and the `steps` capability, as the desktop and web hosts do.
+async fn step_client(relay: &str, secret: &str, room: &str, uid: &str, file: &[u8]) -> Client {
+    let token = ticket_with(secret, room, uid, &format!("{uid}-{}", now()), 7);
+    let hub = NativeHub::connect_with_caps(relay, &token, None, Some(&schema()), gridcraft_live::JOIN_CAPS)
+        .await
+        .unwrap_or_else(|_| panic!("{uid}: the relay connection failed"));
+    let mut s = Session::new();
+    let base = BaseFile { bytes: file, name: FILE, expected_sha256: None };
+    let live =
+        GridLive::start(hub, &format!("doc:{room}"), &base, Access::Edit, uid, &mut s).unwrap_or_else(|e| panic!("{uid}: start failed: {e:?}"));
+    Client { name: uid.to_owned(), s, live }
+}
+
+/// Lane G1 fix I6: a GridCraft step through a real relay (collab-craft steps/gd-relay) with the
+/// document service's own session (`GridWorkerLive`, as `gridcraft-cli live-worker` runs it,
+/// naming `step`): the step reaches the other editor and a late joiner from the relay's state,
+/// and the workbook the service saves (`workbook_from_state` of its checkpoint, the worker's
+/// save path) holds it. An editor of an older build in the room turns steps off with the
+/// older-editor text.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs relay"]
+async fn a_step_through_the_relay_reaches_everyone_and_the_saved_file() {
+    let (relay, secret, room, file) = setup();
+    let base = io::open_bytes(FILE, &file).unwrap().0;
+    let svc_token = ticket_with(&secret, &room, craft_live::SERVICE_UID, &format!("svc-{}", now()), 7);
+    let svc_hub = NativeHub::connect_with_caps(&relay, &svc_token, None, Some(&schema()), &["step"]).await.expect("the service joins");
+    let fb = BaseFile { bytes: &file, name: FILE, expected_sha256: None };
+    let mut worker = gridcraft_live::GridWorkerLive::start(svc_hub, &format!("doc:{room}"), &fb, Access::Edit, craft_live::SERVICE_UID)
+        .expect("the service starts");
+    let mut cs = vec![step_client(&relay, &secret, &room, "alice", &file).await, step_client(&relay, &secret, &room, "bob", &file).await];
+    let end = mono() + Duration::from_secs(30);
+    while cs.iter().any(|c| c.live.steps_refusal().is_some()) {
+        worker.pump();
+        pump_all(&mut cs);
+        assert!(mono() < end, "steps never became available: {:?}", cs.iter().map(|c| c.live.steps_refusal()).collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(cs[0].run("home.mergeCells", json!({"range": "A1:B2"})));
+    assert!(cs[1].run("home.insertSheet", json!({"name": "Notes"})));
+    let end = mono() + Duration::from_secs(30);
+    while !(cs.iter().all(|c| c.wb().sheet(0).is_some_and(|s| s.merges.len() == 1) && c.wb().sheet_index("Notes").is_some())) {
+        worker.pump();
+        pump_all(&mut cs);
+        assert!(mono() < end, "the steps did not reach everyone:\n{}", state(&cs));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(cs[0].run("cell.set", json!({"cell": "Notes!A1", "input": "kept"})));
+    converge(&mut cs, &base, "after the steps").await;
+    let late = step_client(&relay, &secret, &room, "dave", &file).await;
+    cs.push(late);
+    until(&mut cs, 20, "the late joiner Live", all_live).await;
+    converge(&mut cs, &base, "with the late joiner").await;
+    let whole_of = |wb: &Workbook| crate::fingerprint::whole(wb);
+    assert!(whole_of(cs[2].wb()) == whole_of(cs[0].wb()), "the late joiner has the tabs and parts too");
+    // The document service saves what everyone sees.
+    for _ in 0..200 {
+        worker.pump();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let state = worker.core_mut().checkpoint().expect("a checkpoint");
+    let saved = workbook_from_state(worker.base(), &state, None).unwrap();
+    assert!(whole_of(&saved) == whole_of(cs[0].wb()), "the saved workbook differs:\n{}", diff(&whole_of(cs[0].wb()), &whole_of(&saved)));
+    // An editor of an older build (another full schema string, no `steps`): admitted, steps off.
+    let old_token = ticket_with(&secret, &room, "olga", &format!("olga-{}", now()), 7);
+    let old_schema = schema().replace(&format!("_r{}_", gridcraft_live::LIVE_REVISION), "_r2_");
+    let mut old = NativeHub::connect_as(&relay, &old_token, None, Some(&old_schema)).await.expect("an older build is let in");
+    let end = mono() + Duration::from_secs(20);
+    while cs[0].live.steps_refusal().as_deref() != Some(gridcraft_live::STEP_OLD_PEER_TEXT) {
+        worker.pump();
+        pump_all(&mut cs);
+        assert!(mono() < end, "steps stayed on beside an older build: {:?}", cs[0].live.steps_refusal());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // (Steps coming back when it leaves is the relay's room test; a closed native link is
+    // released only after the relay's reconnect grace.)
+    old.close();
 }
