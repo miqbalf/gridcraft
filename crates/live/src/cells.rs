@@ -108,6 +108,9 @@ pub fn from_content(c: Option<&CellContent>, at: CellRef, home: &Home, style: St
     if let Some(c) = c {
         if let Some(code) = &c.py {
             cell.py = Some(Arc::new(PyCode { code: code.clone(), object: c.d.unwrap_or(false), ..PyCode::default() }));
+            // Python runs only where its author runs it: here the cell shows #BLOCKED! until then,
+            // as the engine's own Python cells do (`python.set`).
+            cell.value = gridcraft_core::Value::Error(gridcraft_core::CellError::Blocked);
         } else if let Some(text) = &c.f {
             let mut f = match parse_ids(text, home.sheet, home.layout) {
                 Ok(e) => Formula::from_expr(e),

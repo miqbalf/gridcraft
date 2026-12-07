@@ -45,9 +45,13 @@ pub(crate) struct Mapping {
     /// The command running as an exclusive step now, between its run and its send: the mapping
     /// shares everything it changed (`crate::step`).
     pub step: Option<String>,
-    /// An Undo (`false`) or Redo (`true`) of an exclusive step was asked for outside a step: the
-    /// session runs it as one.
-    pub step_undo: Option<bool>,
+    /// An Undo (`false`) or Redo (`true`) of exclusive step entry `id` was asked for outside a
+    /// step: the session runs it as one.
+    pub step_undo: Option<(bool, u64)>,
+    /// The exclusive step entry the Undo or Redo running as a step now is for.
+    pub undo_target: Option<u64>,
+    /// Exclusive step entries made so far (their ids).
+    pub step_ids: u64,
     /// Never assign this directly: use [`GridApp::set_layout`].
     pub layout: Layout,
     /// The revision of `layout` inside `vol`, set by `set_layout`.
@@ -232,6 +236,8 @@ impl Mapping {
             list: None,
             step: None,
             step_undo: None,
+            undo_target: None,
+            step_ids: 0,
             layout,
             layout_rev,
             uid: uid.to_owned(),
@@ -587,19 +593,7 @@ impl GridApp<'_> {
         }
         let ops: Vec<Op> = steps.iter().filter_map(|s| if let Step::Op(op) = s { Some(op.clone()) } else { None }).collect();
         let writes = undo::merged(writes);
-        let step = if ops.is_empty() {
-            (!writes.is_empty()).then_some(UndoStep::Free { writes })
-        } else {
-            match undo::ordered_step(&ops, &m.uid, writes) {
-                Ok(s) => s,
-                Err(()) => {
-                    // Not one op that can be taken back: nothing before it can be undone either.
-                    m.undo = UndoLog::default();
-                    m.notices.push(undo::UNDO_CLEARED_TEXT.to_owned());
-                    None
-                }
-            }
-        };
+        let step = undo_entry(m, replica, prepared.as_ref(), &ops, writes);
         match (step, &replay) {
             (Some(s), Some(r)) => m.undo.record_replay(s, r.redo),
             (Some(s), None) => m.undo.record(s),
@@ -806,33 +800,38 @@ impl GridApp<'_> {
             m.held.push(redo);
             return Ok(Vec::new());
         }
-        let Some(step) = m.undo.take(redo) else { return Ok(Vec::new()) };
-        let writes = match step {
-            UndoStep::Free { writes } => writes,
+        // The Undo of a step running as a step takes exactly that step's entry (review M3).
+        let step = match m.undo_target.take() {
+            Some(id) => m.undo.take_exclusive(redo, id),
+            None => m.undo.take(redo),
+        };
+        let Some(step) = step else { return Ok(Vec::new()) };
+        let (writes, exclusive) = match step {
+            UndoStep::Free { writes } => (writes, None),
             ordered @ UndoStep::Ordered { .. } => {
                 m.replays.push(Replay { redo, step: ordered, resets: m.resets });
                 return Ok(Vec::new());
+            }
+            UndoStep::Exclusive { id, writes, sheets } => {
+                if m.step.is_none() {
+                    // An exclusive step's undo is a step too: the session asks for the room's
+                    // step lock and runs it then, for this entry (steps design row 15).
+                    m.undo.put_back(UndoStep::Exclusive { id, writes, sheets }, redo);
+                    m.step_undo = Some((redo, id));
+                    return Ok(Vec::new());
+                }
+                if crate::step::changed_since(replica, &writes, &sheets, &m.uid) {
+                    m.undo.put_back(UndoStep::Exclusive { id, writes, sheets }, redo);
+                    let text = if redo { crate::step::REDO_REFUSED_TEXT } else { crate::step::UNDO_REFUSED_TEXT };
+                    m.notices.push(text.to_owned());
+                    return Err(LocalError::Refused(text.to_owned()));
+                }
+                (writes, Some(sheets))
             }
         };
         if m.space == 0 {
             m.undo.put_back(UndoStep::Free { writes }, redo);
             return Err(LocalError::Refused(crate::gate::NOT_YET_TEXT.to_owned()));
-        }
-        if writes.iter().any(|w| w.root == Root::Extra) {
-            if m.step.is_none() {
-                // An exclusive step's undo is a step too: the session asks for the room's step
-                // lock and runs it then (steps design row 15).
-                m.undo.put_back(UndoStep::Free { writes }, redo);
-                m.step_undo = Some(redo);
-                return Ok(Vec::new());
-            }
-            // Refused whole when another editor changed what the step changed since.
-            if writes.iter().any(|w| w.root == Root::Extra && undo::read(replica, w.root, w.sheet, &w.key) != w.after) {
-                m.undo.put_back(UndoStep::Free { writes }, redo);
-                let text = if redo { crate::step::REDO_REFUSED_TEXT } else { crate::step::UNDO_REFUSED_TEXT };
-                m.notices.push(text.to_owned());
-                return Err(LocalError::Refused(text.to_owned()));
-            }
         }
         m.group += 1;
         let group = m.group;
@@ -841,7 +840,15 @@ impl GridApp<'_> {
             m.undo_skipped.push(r.skipped);
         }
         if !r.swapped.is_empty() {
-            m.undo.record_replay(UndoStep::Free { writes: r.swapped }, redo);
+            let entry = match exclusive {
+                Some(sheets) => {
+                    m.step_ids += 1;
+                    let sheets = sheets.iter().map(|(id, _)| (*id, undo::sheet_print(replica, *id, &m.uid))).collect();
+                    UndoStep::Exclusive { id: m.step_ids, writes: r.swapped, sheets }
+                }
+                None => UndoStep::Free { writes: r.swapped },
+            };
+            m.undo.record_replay(entry, redo);
         }
         if !r.updates.is_empty() {
             m.sent.push(SentCommand { group, updates: r.updates.len() });
@@ -875,6 +882,36 @@ fn extras_written(replica: &GridDoc, values: &[(String, String)], befores: &[Ent
             writes.push(KeyWrite { root: Root::Extra, sheet: Id(0), key: k.clone(), before: before.clone(), after });
         }
     }
+}
+
+/// The undo entry of one command: a step's, an ordered edit's, or free writes. An ordered edit
+/// whose ops cannot be taken back as one clears the history before it.
+fn undo_entry(m: &mut Mapping, replica: &GridDoc, prepared: Option<&crate::step::Prepared>, ops: &[Op], writes: Vec<KeyWrite>) -> Option<UndoStep> {
+    if let Some(p) = prepared {
+        return exclusive_entry(m, replica, p, writes);
+    }
+    if ops.is_empty() {
+        return (!writes.is_empty()).then_some(UndoStep::Free { writes });
+    }
+    match undo::ordered_step(ops, &m.uid, writes) {
+        Ok(s) => s,
+        Err(()) => {
+            // Not one op that can be taken back: nothing before it can be undone either.
+            m.undo = UndoLog::default();
+            m.notices.push(undo::UNDO_CLEARED_TEXT.to_owned());
+            None
+        }
+    }
+}
+
+/// A step's undo entry: its writes and a print of each sheet it touched.
+fn exclusive_entry(m: &mut Mapping, replica: &GridDoc, p: &crate::step::Prepared, writes: Vec<KeyWrite>) -> Option<UndoStep> {
+    if writes.is_empty() {
+        return None;
+    }
+    let sheets = crate::step::touched_sheets(&writes, p).into_iter().map(|id| (id, undo::sheet_print(replica, id, &m.uid))).collect();
+    m.step_ids += 1;
+    Some(UndoStep::Exclusive { id: m.step_ids, writes, sheets })
 }
 
 /// After a step's writes: its minted ids are counted, and its author rebuilds from the room

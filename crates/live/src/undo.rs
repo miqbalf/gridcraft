@@ -77,6 +77,55 @@ pub enum Step {
         region: (Id, AxisKind, Vec<Id>),
         writes: Vec<KeyWrite>,
     },
+    /// An exclusive step (`crate::step`): its writes (`extras` entries included) and a print of
+    /// every sheet it touched as it left them ([`sheet_print`]). Its Undo and Redo run as a step
+    /// and are refused whole when anything it wrote, or anything in those sheets, changed since
+    /// (design rows 15-17: nothing another editor did is taken away). `id` names the entry, so a
+    /// deferred Undo takes exactly this one.
+    Exclusive {
+        id: u64,
+        writes: Vec<KeyWrite>,
+        sheets: Vec<(Id, u64)>,
+    },
+}
+
+/// A print of what others put in one sheet: its cells' content (not who wrote it) and formats,
+/// row and column information, default sizes, its rows and columns, and its `extras` parts.
+/// Cells `me` wrote last are left out: this editor's own later typing never blocks its own Undo.
+/// Equal prints mean nobody else changed anything in the sheet.
+#[must_use]
+pub fn sheet_print(doc: &GridDoc, sheet: Id, me: &str) -> u64 {
+    let mut text = String::new();
+    for key in doc.written_cells(sheet) {
+        let content = match doc.cell(sheet, &key) {
+            Entry::Set(c) if c.u.as_deref() == Some(me) => continue,
+            Entry::Set(c) => {
+                let CellContent { v, f, a, d, py, .. } = c;
+                format!("{v:?}{f:?}{a:?}{d:?}{py:?}")
+            }
+            Entry::Cleared => "x".to_owned(),
+            Entry::Absent => String::new(),
+        };
+        text.push_str(&format!("c{key}={content};f{:?};", doc.fmt(sheet, &key)));
+    }
+    for axis in [AxisKind::Rows, AxisKind::Cols] {
+        for key in doc.written_lines(sheet, axis) {
+            text.push_str(&format!("l{key}={:?};", doc.line(sheet, axis, &key)));
+        }
+        let a = doc.axis(sheet, axis, 1);
+        text.push_str(&format!("a{:?}{:?};", a.explicit(), a.deleted()));
+    }
+    for p in ["defw", "defh"] {
+        text.push_str(&format!("p{p}={:?};", doc.sheet_prop(sheet, p)));
+    }
+    let prefix = format!("sheet/{}/", sheet.text());
+    for (k, v) in doc.extras().range(prefix.clone()..) {
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        text.push_str(&format!("e{k}={v};"));
+    }
+    crate::styles::fnv1a64(text.as_bytes())
 }
 
 /// This window's undo and redo stacks, each with the estimated bytes of its steps.
@@ -101,6 +150,17 @@ impl UndoLog {
     /// The step a replayed undo (or redo) wrote, onto the other stack.
     pub fn record_replay(&mut self, step: Step, redo: bool) {
         self.push(!redo, step);
+    }
+
+    /// Takes the exclusive step `id` off its stack wherever it is (a deferred Undo whose step
+    /// another edit has since covered: only that step is undone).
+    pub fn take_exclusive(&mut self, redo: bool, id: u64) -> Option<Step> {
+        let (stack, sizes) = if redo { (&mut self.redo, &mut self.redo_bytes) } else { (&mut self.undo, &mut self.undo_bytes) };
+        let at = stack.iter().rposition(|s| matches!(s, Step::Exclusive { id: x, .. } if *x == id))?;
+        if at < sizes.len() {
+            sizes.remove(at);
+        }
+        Some(stack.remove(at))
     }
 
     /// Takes the next step to undo (or redo).
@@ -183,6 +243,7 @@ fn entry_bytes(e: &Entry<Value>) -> usize {
 pub fn step_bytes(step: &Step) -> usize {
     let writes = match step {
         Step::Free { writes } => writes,
+        Step::Exclusive { writes, sheets, .. } => return 64 + sheets.len() * 16 + writes.iter().map(write_bytes).sum::<usize>(),
         Step::Ordered { region, writes, .. } => {
             return 256 + region.2.len() * 8 + writes.iter().map(write_bytes).sum::<usize>();
         }
@@ -254,7 +315,7 @@ pub(crate) fn follow_rewrites(log: &mut UndoLog, rewrites: &[(KeyWrite, Entry<Va
     }
     for step in log.steps_mut() {
         let writes = match step {
-            Step::Free { writes } | Step::Ordered { writes, .. } => writes,
+            Step::Free { writes } | Step::Ordered { writes, .. } | Step::Exclusive { writes, .. } => writes,
         };
         for w in writes.iter_mut() {
             let (r, s, k) = key_of(w);

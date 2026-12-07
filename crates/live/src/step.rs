@@ -48,6 +48,9 @@ pub(crate) struct Prepared {
     pub new_sheets: Vec<Id>,
     /// The line-and-sheet id counter after the ids this step minted.
     pub minted: u32,
+    /// The tabs before and after the step, by id.
+    pub tabs_before: Vec<Id>,
+    pub tabs_after: Vec<Id>,
 }
 
 /// [`prepare`] while a step command runs; `None` otherwise.
@@ -79,6 +82,38 @@ pub(crate) fn write_values(t: &mut crate::doc::GridTxn, new_sheets: &[Id], value
     for (k, v) in values {
         t.set_extra(k, Some(v));
     }
+}
+
+/// The sheets a step touched: every sheet it wrote a cell, line, size or part of, and every tab
+/// it added or took away.
+pub(crate) fn touched_sheets(writes: &[crate::undo::KeyWrite], p: &Prepared) -> Vec<Id> {
+    use crate::undo::Root;
+    let mut out: BTreeSet<Id> = p.new_sheets.iter().copied().collect();
+    for w in writes {
+        match w.root {
+            Root::Extra => match crate::extras::parse_key(&w.key) {
+                Some(crate::extras::Key::Sheet(id, _) | crate::extras::Key::Obj(id, _, _) | crate::extras::Key::ObjOrder(id)) => {
+                    out.insert(id);
+                }
+                Some(crate::extras::Key::Sheets) => {
+                    let (b, a): (BTreeSet<Id>, BTreeSet<Id>) = (p.tabs_before.iter().copied().collect(), p.tabs_after.iter().copied().collect());
+                    out.extend(b.symmetric_difference(&a).copied());
+                }
+                _ => {}
+            },
+            _ => {
+                out.insert(w.sheet);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Whether the room changed what an exclusive step's entry wrote, or anything in the sheets it
+/// touched, since the entry was made: then its Undo or Redo is refused whole.
+pub(crate) fn changed_since(replica: &GridDoc, writes: &[crate::undo::KeyWrite], sheets: &[(Id, u64)], me: &str) -> bool {
+    writes.iter().any(|w| crate::undo::read(replica, w.root, w.sheet, &w.key) != w.after)
+        || sheets.iter().any(|(id, print)| crate::undo::sheet_print(replica, *id, me) != *print)
 }
 
 /// The reports of this document in `edits`, in order.
@@ -148,7 +183,7 @@ pub(crate) fn prepare(m: &crate::app::Mapping, replica: &GridDoc, edits: &[GridE
         sheet_props: props,
         unshared: Vec::new(),
     };
-    Ok(Some(Prepared { report, base, layout, extras, new_sheets, minted }))
+    Ok(Some(Prepared { report, base, layout, extras, new_sheets, minted, tabs_before: before_ids, tabs_after: after_ids }))
 }
 
 /// Canonical style JSON per workbook and style id, made once.

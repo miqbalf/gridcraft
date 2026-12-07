@@ -169,6 +169,8 @@ pub struct GridLive<H: Hub> {
     step_job: Option<StepJob>,
     /// The editor whose step this window's step waits for (a busy answer), by display name.
     step_waiting: Option<String>,
+    /// Edits held while another editor's step pauses this window, oldest first.
+    held: VecDeque<Held>,
 }
 
 /// A command run as an exclusive step: what to run, and where the selection was when it was
@@ -177,10 +179,21 @@ pub struct GridLive<H: Hub> {
 struct StepJob {
     id: String,
     params: Json,
-    /// The active sheet and the selection at the request.
-    at: Option<(usize, gridcraft_engine::Selection)>,
-    /// An Undo (`Some(false)`) or Redo (`Some(true)`) of an earlier step, not a command.
-    undo: Option<bool>,
+    /// Where it was asked for, by ids (the tab, the selection, the places its parameters name):
+    /// it runs there, or not at all when that was deleted meanwhile (review C2).
+    pin: Option<crate::pin::Pinned>,
+    /// An Undo (`Some((false, entry))`) or Redo (`Some((true, entry))`) of an earlier step's
+    /// undo entry, not a command.
+    undo: Option<(bool, u64)>,
+}
+
+/// An edit this window took while another editor's step paused it: run, in order, once the
+/// pause ends (steps design 2.7, 4.2; review I2).
+#[derive(Clone, Debug)]
+struct Held {
+    id: String,
+    params: Json,
+    pin: Option<crate::pin::Pinned>,
 }
 
 /// Told on another editor's window while their step runs (steps design 4.1).
@@ -189,6 +202,8 @@ pub const PAUSED_TEXT: &str = "{name} is changing the sheets… Your typing cont
 pub const STEP_WAITING_TEXT: &str = "Waiting for {name}'s change…";
 /// This window's step is being made.
 pub const STEP_MAKING_TEXT: &str = "Making this change for everyone…";
+/// A queued step's tab or cells were deleted by another editor before it could run.
+pub const STEP_TARGET_GONE_TEXT: &str = "The sheet or cells this change was for were deleted by someone else. It wasn't made.";
 /// A step larger than the room takes.
 pub const STEP_TOO_LARGE_TEXT: &str = "That change is too large to make while others are editing.";
 /// A step asked for without the link.
@@ -301,6 +316,7 @@ impl<H: Hub> GridLive<H> {
             step_queue: VecDeque::new(),
             step_job: None,
             step_waiting: None,
+            held: VecDeque::new(),
         };
         if let Err(e) = live.bind(session) {
             // Do not leave the document open in the host's session.
@@ -636,6 +652,14 @@ impl<H: Hub> GridLive<H> {
         // clipboard) is carried by the ordered command named here, through the lock.
         let routed = crate::ordered::routed(session, id, &params);
         let class = if routed.is_some() { Class::Ordered } else { class(id) };
+        // Another editor's step pauses this window: its edits wait, by ids, and run after it.
+        let edits = matches!(class, Class::Free | Class::Ordered | Class::Step) || matches!(id, "edit.undo" | "edit.redo");
+        if edits && self.core.paused().is_some() && self.core.editable() {
+            self.activate(session)?;
+            let pin = self.pin_for(session, &params);
+            self.held.push_back(Held { id: id.to_owned(), params, pin });
+            return Ok(Ran::Queued);
+        }
         match class {
             Class::Local => {
                 self.activate(session)?;
@@ -685,15 +709,56 @@ impl<H: Hub> GridLive<H> {
 
     /// Queues `id` (or an Undo or Redo of a step) as an exclusive step: it runs once the room's
     /// step lock is this window's and the room has drained ([`GridLive::pump`]).
-    fn ask_step(&mut self, session: &mut Session, id: &str, params: Json, undo: Option<bool>) -> Result<Ran, String> {
+    fn ask_step(&mut self, session: &mut Session, id: &str, params: Json, undo: Option<(bool, u64)>) -> Result<Ran, String> {
         self.activate(session)?;
         if let Some(why) = self.steps_refusal() {
             return Err(why);
         }
-        let at = session.active().map(|d| (d.wb.active_sheet(), d.selection.clone()));
-        self.step_queue.push_back(StepJob { id: id.to_owned(), params, at, undo });
+        let pin = if undo.is_some() { None } else { self.pin_for(session, &params) };
+        self.step_queue.push_back(StepJob { id: id.to_owned(), params, pin, undo });
         self.next_step();
         Ok(Ran::Queued)
+    }
+
+    /// Where a command asked for now acts, by ids.
+    fn pin_for(&self, session: &Session, params: &Json) -> Option<crate::pin::Pinned> {
+        let d = session.documents().iter().find(|d| d.uid == self.map.doc)?;
+        crate::pin::Pinned::capture(&self.map.layout, d.wb.active_sheet(), &d.selection, params)
+    }
+
+    /// Puts the window where `pin` says (its tab and selection) and gives the parameters as
+    /// they read now; `None` (told) when the place was deleted.
+    fn go_to_pin(&mut self, session: &mut Session, pin: Option<&crate::pin::Pinned>, params: &Json) -> Option<Json> {
+        let Some(pin) = pin else { return Some(params.clone()) };
+        let Ok((si, sel, params)) = pin.resolve(&self.map.layout, params) else {
+            self.map.notices.push(STEP_TARGET_GONE_TEXT.to_owned());
+            return None;
+        };
+        if session.active().is_some_and(|d| d.wb.active_sheet() != si)
+            && session.execute("sheet.activate", serde_json::json!({ "sheet": si })).is_err()
+        {
+            self.map.notices.push(STEP_TARGET_GONE_TEXT.to_owned());
+            return None;
+        }
+        let _ = session.set_selection_quiet(self.map.doc, sel);
+        Some(params)
+    }
+
+    /// Runs the edits held during another editor's step, in order, once no step pauses this
+    /// window.
+    fn replay_held(&mut self, session: &mut Session) {
+        if self.core.paused().is_some() {
+            return;
+        }
+        while let Some(h) = self.held.pop_front() {
+            let Some(params) = self.go_to_pin(session, h.pin.as_ref(), &h.params) else { continue };
+            if let Err(why) = self.run(session, &h.id, params) {
+                self.map.notices.push(why);
+            }
+            if self.core.paused().is_some() {
+                break;
+            }
+        }
     }
 
     /// Asks for the lock for the next queued step when none is open.
@@ -709,9 +774,9 @@ impl<H: Hub> GridLive<H> {
     /// The step machine's answers since the last frame: run the step once the room drained,
     /// end it once ordered or failed, then ask for the next.
     fn drive_steps(&mut self, session: &mut Session) {
-        if let Some(redo) = self.map.step_undo.take() {
+        if let Some((redo, entry)) = self.map.step_undo.take() {
             let id = if redo { "edit.redo" } else { "edit.undo" };
-            if let Err(why) = self.ask_step(session, id, Json::Null, Some(redo)) {
+            if let Err(why) = self.ask_step(session, id, Json::Null, Some((redo, entry))) {
                 self.map.notices.push(why);
             }
         }
@@ -726,6 +791,7 @@ impl<H: Hub> GridLive<H> {
                 LockAnswer::Failed(why) => self.end_step(Some(why)),
             }
         }
+        self.replay_held(session);
         self.next_step();
     }
 
@@ -762,34 +828,47 @@ impl<H: Hub> GridLive<H> {
         };
         // What was typed before goes out first, on its own.
         self.flush(session);
+        // The engine must hold everything the replica holds before the command runs on it: a
+        // remote change held back for an open undo group is applied now, or the step waits for
+        // nothing and is not made (it would write older values over others' cells; review M6).
+        if !self.map.pending.is_empty() {
+            let done = {
+                let mut app = GridApp { session, map: &mut self.map };
+                app.retry(self.core.live().doc())
+            };
+            if done.is_err() || !self.map.pending.is_empty() {
+                self.core.step_release(Some(token));
+                self.step_job = None;
+                self.map.notices.push(crate::step::STEP_FAILED_TEXT.to_owned());
+                return;
+            }
+        }
         if let Err(e) = self.activate(session) {
             self.core.step_release(Some(token));
             self.step_job = None;
             self.map.notices.push(e);
             return;
         }
-        if let Some((sheet, sel)) = &job.at
-            && session.active().is_some_and(|d| d.wb.active_sheet() != *sheet)
-        {
-            let _ = session.execute("sheet.activate", serde_json::json!({ "sheet": sheet }));
-            let _ = session.set_selection_quiet(self.map.doc, sel.clone());
-        } else if let Some((_, sel)) = &job.at {
-            let _ = session.set_selection_quiet(self.map.doc, sel.clone());
-        }
+        // The command runs where it was asked for, by ids; not at all when that went.
+        let Some(params) = self.go_to_pin(session, job.pin.as_ref(), &job.params) else {
+            self.core.step_release(Some(token));
+            self.step_job = None;
+            return;
+        };
         self.map.step = Some(job.id.clone());
         let ran = match job.undo {
-            Some(redo) => {
+            Some((redo, entry)) => {
+                self.map.undo_target = Some(entry);
                 self.core.queue().push(if redo { GridEdit::Redo } else { GridEdit::Undo });
                 Ok(())
             }
-            None => session.execute(&job.id, job.params.clone()).map(|_| ()).map_err(|e| e.to_string()),
+            None => session.execute(&job.id, params).map(|_| ()).map_err(|e| e.to_string()),
         };
+        // A command that refused may still have changed the workbook before it did (the
+        // engine keeps what it changed): what it changed goes out as the step all the same, so
+        // every window ends as this one (sweep, review I1). Its error is told.
         if let Err(e) = ran {
-            self.map.step = None;
-            self.core.step_release(Some(token));
-            self.step_job = None;
             self.map.notices.push(e);
-            return;
         }
         let sent = {
             let mut app = GridApp { session, map: &mut self.map };
@@ -1155,17 +1234,24 @@ impl<H: Hub> GridLive<H> {
     /// "Waiting for Bob's change…" while an ordered edit waits for another editor's lock.
     #[must_use]
     pub fn status_line(&self) -> Option<String> {
+        self.status_parts().map(|(text, name)| text.replace("{name}", &name))
+    }
+
+    /// [`status_line`](Self::status_line) as its text (an English key with `{name}`, to translate
+    /// before filling) and the name that goes in it.
+    #[must_use]
+    pub fn status_parts(&self) -> Option<(&'static str, String)> {
         if let Some(p) = self.core.paused() {
-            return Some(PAUSED_TEXT.replace("{name}", &p.holder));
+            return Some((PAUSED_TEXT, p.holder.clone()));
         }
         if let Some(who) = &self.step_waiting {
-            return Some(STEP_WAITING_TEXT.replace("{name}", who));
+            return Some((STEP_WAITING_TEXT, who.clone()));
         }
         if self.step_job.is_some() {
-            return Some(STEP_MAKING_TEXT.to_owned());
+            return Some((STEP_MAKING_TEXT, String::new()));
         }
         let holder = self.ordered.waiting_for()?;
-        Some(format!("Waiting for {}'s change…", self.holder_name(holder)))
+        Some((STEP_WAITING_TEXT, self.holder_name(holder)))
     }
 
     /// Builds the engine from a checkpoint's state, as the link does when the room's snapshot

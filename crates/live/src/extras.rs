@@ -8,6 +8,9 @@
 //! - `wb/sheets`: the tabs in order, each `{id, name}`. A base sheet keeps `Id::base(i)`; a sheet
 //!   a step added has an id minted in its author's space. Absent: the base file's tabs.
 //! - `sheet/<id>/<part>`: one sheet's merges, freeze, filter, rules, … ([`SHEET_PARTS`]).
+//! - `sheet/<id>/obj/<kind>/<n>`: one chart, picture, shape, slicer or form control, each its
+//!   own value ([`OBJ_KINDS`]), and `sheet/<id>/objorder` the sheet's objects in order: a change
+//!   to one object never sends the others (review I3).
 //! - `wb/<part>`: a workbook setting ([`WB_PARTS`]).
 //!
 //! The file is the truth for a key until the key exists; after that the value wins. A value is
@@ -47,7 +50,7 @@ pub const SHEET_PARTS: &[(&str, &[&str])] = &[
     ("validation", &["validations"]),
     ("tab", &["tab_color", "visibility", "summary_below", "summary_right", "right_to_left"]),
     ("tables", &["tables"]),
-    ("objects", &["cell_pictures", "charts", "images", "shapes", "slicers", "controls"]),
+    ("cellpics", &["cell_pictures"]),
     ("comments", &["comments"]),
     ("links", &["hyperlinks"]),
     ("sparklines", &["sparklines"]),
@@ -105,6 +108,67 @@ pub enum Key<'a> {
     Sheets,
     Sheet(Id, &'a str),
     Wb(&'a str),
+    /// One drawing object of a sheet: its kind ([`OBJ_KINDS`]) and its id.
+    Obj(Id, &'a str, u32),
+    /// A sheet's objects in order: `[[kind, id], …]`.
+    ObjOrder(Id),
+}
+
+/// The kinds of drawing object a sheet holds, each a value of its own.
+pub const OBJ_KINDS: [&str; 5] = ["chart", "image", "shape", "slicer", "control"];
+
+/// The key of one object.
+#[must_use]
+pub fn obj_key(sheet: Id, kind: &str, id: u32) -> String {
+    format!("sheet/{}/obj/{kind}/{id}", sheet.text())
+}
+
+/// The key of a sheet's object order.
+#[must_use]
+pub fn order_key(sheet: Id) -> String {
+    format!("sheet/{}/objorder", sheet.text())
+}
+
+/// A sheet's objects of `kind`, in order, as (id, model serde).
+fn objs_of(sh: &Sheet, kind: &str) -> Vec<(u32, Value)> {
+    fn each<T: Serialize>(v: &[T], id: impl Fn(&T) -> u32) -> Vec<(u32, Value)> {
+        v.iter().map(|o| (id(o), serde_json::to_value(o).unwrap_or(Value::Null))).collect()
+    }
+    match kind {
+        "chart" => each(&sh.charts, |o| o.id),
+        "image" => each(&sh.images, |o| o.id),
+        "shape" => each(&sh.shapes, |o| o.id),
+        "slicer" => each(&sh.slicers, |o| o.id),
+        "control" => each(&sh.controls, |o| o.id),
+        _ => Vec::new(),
+    }
+}
+
+/// Puts `items` as the sheet's objects of `kind`. All or nothing.
+fn set_objs(sh: &mut Sheet, kind: &str, items: Vec<Value>) -> Result<(), String> {
+    fn read<T: serde::de::DeserializeOwned>(items: Vec<Value>) -> Result<Vec<T>, String> {
+        items.into_iter().map(|v| serde_json::from_value(v).map_err(|e| e.to_string())).collect()
+    }
+    match kind {
+        "chart" => sh.charts = read(items)?,
+        "image" => sh.images = read(items)?,
+        "shape" => sh.shapes = read(items)?,
+        "slicer" => sh.slicers = read(items)?,
+        "control" => sh.controls = read(items)?,
+        _ => return Err(format!("unknown object kind {kind}")),
+    }
+    Ok(())
+}
+
+/// Every drawing object of a sheet, in order, as `[kind, id, value]` (for comparing workbooks).
+#[must_use]
+pub fn sheet_objects(sh: &Sheet) -> Value {
+    Value::Array(OBJ_KINDS.iter().flat_map(|k| objs_of(sh, k).into_iter().map(move |(id, v)| json!([k, id, v]))).collect())
+}
+
+/// A sheet's objects in order, as `[kind, id]`.
+fn order_of(sh: &Sheet) -> Vec<(String, u32)> {
+    OBJ_KINDS.iter().flat_map(|k| objs_of(sh, k).into_iter().map(move |(id, _)| ((*k).to_owned(), id))).collect()
 }
 
 /// Reads a key; `None` for one this build does not know (a newer build's), which is ignored.
@@ -115,6 +179,14 @@ pub fn parse_key(key: &str) -> Option<Key<'_>> {
     }
     if let Some(rest) = key.strip_prefix("sheet/") {
         let (id, part) = rest.split_once('/')?;
+        if part == "objorder" {
+            return Some(Key::ObjOrder(Id::parse(id)?));
+        }
+        if let Some(obj) = part.strip_prefix("obj/") {
+            let (kind, n) = obj.split_once('/')?;
+            let kind = OBJ_KINDS.iter().find(|k| **k == kind)?;
+            return Some(Key::Obj(Id::parse(id)?, kind, n.parse().ok()?));
+        }
         return SHEET_PARTS.iter().any(|(p, _)| *p == part).then_some(Key::Sheet(Id::parse(id)?, part));
     }
     let part = key.strip_prefix("wb/")?;
@@ -161,14 +233,7 @@ fn copy_sheet_part(to: &mut Sheet, from: &Sheet, part: &str) {
             to.right_to_left = from.right_to_left;
         }
         "tables" => to.tables.clone_from(&from.tables),
-        "objects" => {
-            to.cell_pictures.clone_from(&from.cell_pictures);
-            to.charts.clone_from(&from.charts);
-            to.images.clone_from(&from.images);
-            to.shapes.clone_from(&from.shapes);
-            to.slicers.clone_from(&from.slicers);
-            to.controls.clone_from(&from.controls);
-        }
+        "cellpics" => to.cell_pictures.clone_from(&from.cell_pictures),
         "comments" => to.comments.clone_from(&from.comments),
         "links" => to.hyperlinks.clone_from(&from.hyperlinks),
         "sparklines" => to.sparklines.clone_from(&from.sparklines),
@@ -333,6 +398,15 @@ fn apply_list(base: &Workbook, list: &[SheetEntry]) -> Result<Workbook, String> 
     let mut wb = base.clone();
     let protected = wb.protected_structure;
     wb.protected_structure = false;
+    // Every tab shows while the list is applied (a workbook keeps one visible tab, so deleting
+    // the only visible one of the file would be refused); each takes its own visibility back
+    // after, and the room's `tab` values are laid over later (review I4).
+    let hidden: Vec<(u64, gridcraft_model::Visibility)> = wb.sheets.iter().map(|s| (s.uid.get(), s.visibility)).collect();
+    for sh in &mut wb.sheets {
+        if sh.visibility != gridcraft_model::Visibility::Visible {
+            Arc::make_mut(sh).visibility = gridcraft_model::Visibility::Visible;
+        }
+    }
     let mut s = Session::new();
     s.add_document(DocState::new(wb, None, "base".into(), Trust::FromFile));
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, p).map(|_| ()).map_err(|e| format!("{id}: {e}"));
@@ -350,7 +424,6 @@ fn apply_list(base: &Workbook, list: &[SheetEntry]) -> Result<Workbook, String> 
     // Base sheets the list does not hold go, last first.
     for i in (0..now.len()).rev() {
         if now.get(i).is_some_and(|id| !wanted.contains(id)) {
-            // A workbook keeps one visible sheet: show one that stays before deleting.
             run(&mut s, "home.deleteSheet", json!({"sheet": i}))?;
             now.remove(i);
         }
@@ -375,6 +448,13 @@ fn apply_list(base: &Workbook, list: &[SheetEntry]) -> Result<Workbook, String> 
     }
     let mut out = s.active().map(|d| (*d.wb).clone()).ok_or("no workbook")?;
     out.protected_structure = protected;
+    for sh in &mut out.sheets {
+        if let Some((_, v)) = hidden.iter().find(|(uid, _)| *uid == sh.uid.get())
+            && *v != sh.visibility
+        {
+            Arc::make_mut(sh).visibility = *v;
+        }
+    }
     for (sheet, id) in out.sheets.iter().zip(&now) {
         crate::layout::tag_sheet(sheet, *id);
     }
@@ -476,8 +556,13 @@ fn scratch(like: &Workbook) -> Workbook {
 /// sheet part and workbook part the room holds, moved to the current frame. `ids` are the tabs'
 /// ids by engine index. A value that does not read is logged and skipped (the file's stands).
 pub fn overlay(wb: &mut Workbook, layout: &Layout, ops: &[Op], extras: &BTreeMap<String, String>) {
+    let mut object_sheets: BTreeSet<Id> = BTreeSet::new();
     for (key, text) in extras {
         let Some(k) = parse_key(key) else { continue };
+        if let Key::Obj(id, ..) | Key::ObjOrder(id) = k {
+            object_sheets.insert(id);
+            continue;
+        }
         let Some((at, v)) = open_envelope(text) else {
             log::warn!("gridcraft-live: the room's {key} does not read; the file's stands");
             continue;
@@ -502,6 +587,7 @@ pub fn overlay(wb: &mut Workbook, layout: &Layout, ops: &[Op], extras: &BTreeMap
                     read.and_then(|v| wb.sheet_mut(i).map_or(Ok(()), |sh| set_sheet_part(sh, part, &v)))
                 }
             },
+            Key::Obj(..) | Key::ObjOrder(_) => Ok(()),
             Key::Wb(part) => {
                 let read = if at < ops.len() && part == "names" {
                     let mut s = scratch(wb);
@@ -519,6 +605,53 @@ pub fn overlay(wb: &mut Workbook, layout: &Layout, ops: &[Op], extras: &BTreeMap
             log::warn!("gridcraft-live: the room's {key} did not apply ({e}); the file's stands");
         }
     }
+    for id in object_sheets {
+        if let Some(i) = layout.sheet_index(id)
+            && let Err(e) = overlay_objects(wb, i, id, layout, ops, extras)
+        {
+            log::warn!("gridcraft-live: the room's objects of a sheet did not apply ({e}); the file's stand");
+        }
+    }
+}
+
+/// Lays a sheet's object values and order over sheet `i`: each object the order names, from its
+/// own value (moved to the current frame) or, with none, as the sheet holds it.
+fn overlay_objects(wb: &mut Workbook, i: usize, id: Id, layout: &Layout, ops: &[Op], extras: &BTreeMap<String, String>) -> Result<(), String> {
+    let current = wb.sheet(i).ok_or("no sheet")?.clone();
+    let order: Vec<(String, u32)> = match extras.get(&order_key(id)).and_then(|t| open_envelope(t)) {
+        Some((_, v)) => serde_json::from_value(v).map_err(|e| e.to_string())?,
+        None => order_of(&current),
+    };
+    let mut lists: BTreeMap<&str, Vec<Value>> = OBJ_KINDS.iter().map(|k| (*k, Vec::new())).collect();
+    for (kind, n) in &order {
+        let Some(k) = OBJ_KINDS.iter().find(|k| **k == kind.as_str()) else { continue };
+        let value = match extras.get(&obj_key(id, k, *n)).and_then(|t| open_envelope(t)) {
+            Some((at, v)) => Some(shift_object(wb, i, k, v, layout, ops, usize::try_from(at).unwrap_or(usize::MAX))?),
+            None => objs_of(&current, k).into_iter().find(|(x, _)| x == n).map(|(_, v)| v),
+        };
+        if let (Some(v), Some(list)) = (value, lists.get_mut(k)) {
+            list.push(v);
+        }
+    }
+    let sh = wb.sheet_mut(i).ok_or("no sheet")?;
+    let mut next = sh.clone();
+    for (k, items) in lists {
+        set_objs(&mut next, k, items)?;
+    }
+    *sh = next;
+    Ok(())
+}
+
+/// One object written in the frame of op `at`, moved to the current frame.
+fn shift_object(wb: &Workbook, i: usize, kind: &str, v: Value, layout: &Layout, ops: &[Op], at: usize) -> Result<Value, String> {
+    if at >= ops.len() {
+        return Ok(v);
+    }
+    let mut s = scratch(wb);
+    let sh = s.sheet_mut(i).ok_or("no sheet")?;
+    set_objs(sh, kind, vec![v])?;
+    shift_frame(&mut s, layout, ops, at);
+    s.sheet(i).and_then(|sh| objs_of(sh, kind).into_iter().next()).map(|(_, v)| v).ok_or_else(|| "the object did not move".to_owned())
 }
 
 /// Every part that differs from `before` to `after`, as `(key, stored value)`. `before_ids` and
@@ -545,6 +678,18 @@ pub fn diff(before: &Workbook, after: &Workbook, before_ids: &[Id], after_ids: &
             let (vb, va) = (sheet_part(sb, part), sheet_part(sa, part));
             if vb != va {
                 out.push((sheet_key(*id, part), envelope(at, va)));
+            }
+        }
+        let (ob, oa) = (order_of(sb), order_of(sa));
+        if ob != oa {
+            out.push((order_key(*id), envelope(at, serde_json::to_value(&oa).unwrap_or(Value::Null))));
+        }
+        for k in OBJ_KINDS {
+            let before = objs_of(sb, k);
+            for (n, va) in objs_of(sa, k) {
+                if before.iter().find(|(x, _)| *x == n).is_none_or(|(_, vb)| *vb != va) {
+                    out.push((obj_key(*id, k, n), envelope(at, va)));
+                }
             }
         }
     }

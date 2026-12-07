@@ -28,7 +28,11 @@ mod rich_paste;
 #[cfg(feature = "test-util")]
 mod steps;
 #[cfg(feature = "test-util")]
+mod steps_fix1;
+#[cfg(feature = "test-util")]
 mod support;
+#[cfg(feature = "test-util")]
+mod sweep;
 #[cfg(feature = "test-util")]
 mod trace;
 #[cfg(feature = "test-util")]

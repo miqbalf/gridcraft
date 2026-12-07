@@ -11,7 +11,8 @@ pub fn finger(wb: &Workbook) -> String {
         let mut cells: Vec<(CellRef, &Cell)> = s.cells.iter().collect();
         cells.sort_by_key(|(c, _)| *c);
         for (c, cell) in cells {
-            let f = cell.formula.as_ref().map(|f| f.text.clone());
+            let f =
+                cell.formula.as_ref().map(|f| f.text.clone()).or_else(|| cell.py.as_ref().map(|p| format!("PY({}, object {})", p.code, p.object)));
             let style = serde_json::to_string(wb.styles.get(cell.style)).unwrap();
             out.push_str(&format!("{} {:?} {:?} {}\n", c.a1(), cell.value, f, style));
         }
@@ -55,13 +56,14 @@ pub fn diff(a: &str, b: &str) -> String {
 /// [`finger`] and everything an exclusive step shares besides cells: the tabs' names and every
 /// sheet and workbook part of `gridcraft_live::extras`.
 pub fn whole(wb: &Workbook) -> String {
-    use gridcraft_live::extras::{SHEET_PARTS, WB_PARTS, sheet_part, wb_part};
+    use gridcraft_live::extras::{SHEET_PARTS, WB_PARTS, sheet_objects, sheet_part, wb_part};
     let mut out = finger(wb);
     for s in &wb.sheets {
         out.push_str(&format!("tab {}\n", s.name));
         for (part, _) in SHEET_PARTS {
             out.push_str(&format!("  {part} {}\n", sheet_part(s, part)));
         }
+        out.push_str(&format!("  objects {}\n", sheet_objects(s)));
     }
     for (part, _) in WB_PARTS {
         out.push_str(&format!("wb {part} {}\n", wb_part(wb, part)));
