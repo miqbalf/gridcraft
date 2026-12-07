@@ -79,6 +79,8 @@ pub(crate) struct Targets {
     pub epoch: bool,
     /// The layout (rows or columns) or the op log changed.
     pub layout: bool,
+    /// A step wrote `extras`: rebuild from the room.
+    pub extras: bool,
 }
 
 impl Targets {
@@ -117,6 +119,8 @@ impl Targets {
                 GridChange::Styles { keys } => t.restyle(layout, doc, keys, unresolved),
                 GridChange::Meta => t.epoch = true,
                 GridChange::Notes => {}
+                // A step's values: the workbook is rebuilt from the room (`GridApp::apply`).
+                GridChange::Extras { .. } => t.extras = true,
                 GridChange::Ops { .. } | GridChange::Axis { .. } => t.layout = true,
             }
         }
@@ -319,7 +323,13 @@ fn line(cx: &mut RemoteCtx, ctx: &Ctx, doc: &GridDoc, at: (usize, AxisKind, Id),
             |(_, s)| Some(cx.intern_style(&s)),
         ),
     };
-    let info = LineInfo { size, hidden: manual || fh, custom, style, ..cur };
+    let outline = match doc.line(sheet.id, axis, &line_key(id, "ol")) {
+        Entry::Absent => base.outline,
+        Entry::Cleared => 0,
+        Entry::Set(v) => v.as_u64().map_or(base.outline, |n| u8::try_from(n.min(7)).unwrap_or(7)),
+    };
+    let collapsed = bool_entry(doc.line(sheet.id, axis, &line_key(id, "co")), base.collapsed);
+    let info = LineInfo { size, hidden: manual || fh, custom, style, outline, collapsed };
     cx.set_line(i, axis, pos, (info != LineInfo::default()).then_some(info))
 }
 
@@ -337,10 +347,28 @@ fn props(cx: &mut RemoteCtx, ctx: &Ctx, doc: &GridDoc, i: usize) -> gridcraft_en
 /// [`LiveError::Decode`](craft_collab::LiveError::Decode) when the document names something the
 /// engine refuses.
 pub(crate) fn build(base: &Workbook, doc: &GridDoc, source: Option<Arc<dyn VolatileSource>>) -> Result<Workbook, craft_collab::LiveError> {
+    let extras = doc.extras();
+    build_with(base, doc, &extras, source)
+}
+
+/// The base the room's workbook is built on: the file with the room's tab list applied.
+pub(crate) fn effective(base: &Workbook, extras: &std::collections::BTreeMap<String, String>) -> Workbook {
+    crate::extras::effective_base(base, crate::extras::sheet_list(extras).as_deref())
+}
+
+/// [`build`] with `extras` in place of the document's own (a step's values before they are
+/// written, to see what the room will build).
+pub(crate) fn build_with(
+    base: &Workbook,
+    doc: &GridDoc,
+    extras: &std::collections::BTreeMap<String, String>,
+    source: Option<Arc<dyn VolatileSource>>,
+) -> Result<Workbook, craft_collab::LiveError> {
     let fail = |e: gridcraft_engine::EngineError| {
         log::warn!("gridcraft-live: the room's state did not apply: {e}");
         craft_collab::LiveError::Decode
     };
+    let base = &effective(base, extras);
     let layout = Layout::from_doc(doc, base);
     let t = Targets::everything(&layout, doc);
     let mut s = Session::new();
@@ -348,8 +376,12 @@ pub(crate) fn build(base: &Workbook, doc: &GridDoc, source: Option<Arc<dyn Volat
     let uid = s.active().map(|d| d.uid).ok_or(craft_collab::LiveError::Decode)?;
     s.set_volatile_source(uid, source).map_err(fail)?;
     let ctx = Ctx { base, layout: &layout };
+    let ops = doc.ops_from(0);
     s.apply_remote(uid, |cx| {
         structure(cx, &ctx)?;
+        if !extras.is_empty() {
+            crate::extras::overlay(cx.workbook_mut(), &layout, &ops, extras);
+        }
         apply(cx, &ctx, doc, &t, &mut BTreeSet::new())
     })
     .map_err(fail)?;

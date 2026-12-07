@@ -15,6 +15,8 @@
 //!     props                "defw", "defh", …
 //! "styles"  YMap    style key -> canonical style JSON
 //! "ops"     YArray  the op log
+//! "extras"  YMap    key -> JSON text: what a step changed outside the cells (live revision 3,
+//!                   `crate::extras`); written only under the step lock, last writer wins
 //! ```
 //!
 //! An absent key means "the base file's"; `null` means cleared. `lanes`, `lane_of` and `over`
@@ -29,6 +31,8 @@ pub const SHEETS: &str = "sheets";
 pub const SHEET: &str = "sheet";
 pub const STYLES: &str = "styles";
 pub const OPS: &str = "ops";
+/// State outside the cells, written by exclusive steps (`crate::extras`).
+pub const EXTRAS: &str = "extras";
 
 pub const META_BASE: &str = "base";
 pub const META_SEED: &str = "seed";

@@ -2,12 +2,13 @@
 //! between the engine and the room's document, and the command gate; the host owns the engine
 //! [`Session`] and passes it to each call.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use craft_collab::{ClientMsg, Hub, LiveError, Replica};
 use craft_live::ordered::{Action, Ordered, Polled};
+use craft_live::step::{LockAnswer, StepFailure, StepSent, StepUndo};
 use craft_live::{Access, LiveApp, LiveEditing, LiveStatus, uid_of};
 use gridcraft_calc::VolatileSource;
 use gridcraft_core::CellRef;
@@ -40,7 +41,9 @@ pub type Peer = craft_live::Peer<GridPos>;
 /// - 2: a cleared cell is written as content with its author and what they saw
 ///   ([`CellContent::cleared`](crate::CellContent::cleared)), not `null`; range rewrites leave
 ///   notes in `meta` (`rw/<uid>`, `clash/<uid>`, [`crate::clash`]).
-pub const LIVE_REVISION: u32 = 2;
+/// - 3: exclusive steps: the `extras` root (tabs, sheet parts, workbook settings,
+///   [`crate::extras`]) and the line parts `ol`, `co` (outline level, collapsed).
+pub const LIVE_REVISION: u32 = 3;
 
 /// The relay's schema string for this build: `gridcraft/1_r<revision>_<build>` (Ruling R1).
 /// `gridcraft/1` is the family the relay types the roots by; `<revision>` is [`LIVE_REVISION`];
@@ -160,7 +163,43 @@ pub struct GridLive<H: Hub> {
     /// A renewed ticket went to the hub while connected: the hub switches links once the new one
     /// joined. Until then (or [`SWITCH_WAIT_MS`]) a granted edit does not run.
     switch_since: Option<f64>,
+    /// Step commands waiting for the room's step lock, oldest first.
+    step_queue: VecDeque<StepJob>,
+    /// The step command asked for now, from its request until its last answer.
+    step_job: Option<StepJob>,
+    /// The editor whose step this window's step waits for (a busy answer), by display name.
+    step_waiting: Option<String>,
 }
+
+/// A command run as an exclusive step: what to run, and where the selection was when it was
+/// asked for (the command runs there once the room has drained).
+#[derive(Clone, Debug)]
+struct StepJob {
+    id: String,
+    params: Json,
+    /// The active sheet and the selection at the request.
+    at: Option<(usize, gridcraft_engine::Selection)>,
+    /// An Undo (`Some(false)`) or Redo (`Some(true)`) of an earlier step, not a command.
+    undo: Option<bool>,
+}
+
+/// Told on another editor's window while their step runs (steps design 4.1).
+pub const PAUSED_TEXT: &str = "{name} is changing the sheets… Your typing continues in a moment.";
+/// This window's step waits for another editor's.
+pub const STEP_WAITING_TEXT: &str = "Waiting for {name}'s change…";
+/// This window's step is being made.
+pub const STEP_MAKING_TEXT: &str = "Making this change for everyone…";
+/// A step larger than the room takes.
+pub const STEP_TOO_LARGE_TEXT: &str = "That change is too large to make while others are editing.";
+/// A step asked for without the link.
+pub const STEP_OFFLINE_TEXT: &str = "This change needs the connection to the other editors. Try again once you are reconnected.";
+/// The client-loop guard (not a limit a person meets by working).
+pub const STEP_RATE_TEXT: &str = "You are making changes like this too quickly. Try again in a moment.";
+/// Steps are off because an older editor is in the room (design row 18).
+pub const STEP_OLD_PEER_TEXT: &str =
+    "This feature is paused because someone in the file uses an older version of the editor. It works again when they reload.";
+/// Steps are off because no document service that saves them is in the room (row 19).
+pub const STEP_NO_SAVER_TEXT: &str = "This feature needs the document service, which is not running right now. Try again in a moment.";
 
 /// How long a renewed ticket waits for an open ordered edit to end before it goes to the hub
 /// anyway. The page asks for a new ticket 480 s after the last one, which came about 100 s
@@ -259,6 +298,9 @@ impl<H: Hub> GridLive<H> {
             ordered_ran: false,
             ticket_waiting: None,
             switch_since: None,
+            step_queue: VecDeque::new(),
+            step_job: None,
+            step_waiting: None,
         };
         if let Err(e) = live.bind(session) {
             // Do not leave the document open in the host's session.
@@ -357,6 +399,7 @@ impl<H: Hub> GridLive<H> {
             self.map.copy_ended = copying;
         }
         self.drive_ordered(session);
+        self.drive_steps(session);
         let now = self.now();
         self.hand_ticket(now);
         self.after_pump(session);
@@ -387,7 +430,7 @@ impl<H: Hub> GridLive<H> {
         self.gather_notices();
         self.stamp_unmerged();
         let Some(u) = self.map.unmerged.take() else { return Vec::new() };
-        let built = crate::unmerged::build(&self.map.base, &u.states);
+        let built = crate::unmerged::build(&self.map.file, &u.states);
         let mut copies = Vec::new();
         for bytes in built.workbooks {
             let name = self.copy_names.next(&self.map.name, u.at, "xlsx");
@@ -614,8 +657,167 @@ impl<H: Hub> GridLive<H> {
                 let pending = request(session, &self.map.layout, routed.unwrap_or(id), &params)?;
                 self.enqueue(pending)
             }
+            Class::Step => self.ask_step(session, id, params, None),
             Class::NotYet => Err(NOT_YET_TEXT.to_owned()),
         }
+    }
+
+    /// Why a step cannot be asked for now, as the text for the person; `None` when it can.
+    fn steps_refusal(&self) -> Option<String> {
+        if !self.core.editable() {
+            return Some(self.core.not_editable());
+        }
+        if self.core.steps_available() {
+            return None;
+        }
+        Some(
+            match self.core.steps_off_reason() {
+                Some(craft_collab::REASON_OLD_PEER) => STEP_OLD_PEER_TEXT,
+                Some(craft_collab::REASON_NO_SAVER) => STEP_NO_SAVER_TEXT,
+                // Switched off, no step right, or a relay without steps: today's text.
+                _ => NOT_YET_TEXT,
+            }
+            .to_owned(),
+        )
+    }
+
+    /// Queues `id` (or an Undo or Redo of a step) as an exclusive step: it runs once the room's
+    /// step lock is this window's and the room has drained ([`GridLive::pump`]).
+    fn ask_step(&mut self, session: &mut Session, id: &str, params: Json, undo: Option<bool>) -> Result<Ran, String> {
+        self.activate(session)?;
+        if let Some(why) = self.steps_refusal() {
+            return Err(why);
+        }
+        let at = session.active().map(|d| (d.wb.active_sheet(), d.selection.clone()));
+        self.step_queue.push_back(StepJob { id: id.to_owned(), params, at, undo });
+        self.next_step();
+        Ok(Ran::Queued)
+    }
+
+    /// Asks for the lock for the next queued step when none is open.
+    fn next_step(&mut self) {
+        if self.step_job.is_some() {
+            return;
+        }
+        let Some(job) = self.step_queue.pop_front() else { return };
+        self.core.step_request(crate::gate::STEP_KIND, crate::gate::is_slow(&job.id));
+        self.step_job = Some(job);
+    }
+
+    /// The step machine's answers since the last frame: run the step once the room drained,
+    /// end it once ordered or failed, then ask for the next.
+    fn drive_steps(&mut self, session: &mut Session) {
+        if let Some(redo) = self.map.step_undo.take() {
+            let id = if redo { "edit.redo" } else { "edit.undo" };
+            if let Err(why) = self.ask_step(session, id, Json::Null, Some(redo)) {
+                self.map.notices.push(why);
+            }
+        }
+        // The pause and transition events are the machine's; this window reads the pause state.
+        let _ = self.core.take_step_events();
+        while let Some(answer) = self.core.step_poll() {
+            match answer {
+                LockAnswer::Busy { holder } => self.step_waiting = Some(holder),
+                LockAnswer::Granted { .. } => self.step_waiting = None,
+                LockAnswer::Drained { token } => self.run_step(session, token),
+                LockAnswer::Ordered { .. } => self.end_step(None),
+                LockAnswer::Failed(why) => self.end_step(Some(why)),
+            }
+        }
+        self.next_step();
+    }
+
+    /// This window's step ended: told when it failed.
+    fn end_step(&mut self, failed: Option<StepFailure>) {
+        self.step_job = None;
+        self.step_waiting = None;
+        if let Some(why) = failed {
+            let text = self.failure_text(why);
+            if !self.map.notices.contains(&text) {
+                self.map.notices.push(text);
+            }
+        }
+    }
+
+    fn failure_text(&self, why: StepFailure) -> String {
+        match why {
+            StepFailure::TooLarge => STEP_TOO_LARGE_TEXT.to_owned(),
+            StepFailure::Offline => STEP_OFFLINE_TEXT.to_owned(),
+            StepFailure::Rate => STEP_RATE_TEXT.to_owned(),
+            StepFailure::Unavailable | StepFailure::NoRight | StepFailure::ReadOnly => {
+                self.steps_refusal().unwrap_or_else(|| crate::step::STEP_FAILED_TEXT.to_owned())
+            }
+            _ => crate::step::STEP_FAILED_TEXT.to_owned(),
+        }
+    }
+
+    /// The room drained for this window's step: run its command once, where it was asked for,
+    /// and send the whole change as the step's one op.
+    fn run_step(&mut self, session: &mut Session, token: u64) {
+        let Some(job) = self.step_job.clone() else {
+            self.core.step_release(Some(token));
+            return;
+        };
+        // What was typed before goes out first, on its own.
+        self.flush(session);
+        if let Err(e) = self.activate(session) {
+            self.core.step_release(Some(token));
+            self.step_job = None;
+            self.map.notices.push(e);
+            return;
+        }
+        if let Some((sheet, sel)) = &job.at
+            && session.active().is_some_and(|d| d.wb.active_sheet() != *sheet)
+        {
+            let _ = session.execute("sheet.activate", serde_json::json!({ "sheet": sheet }));
+            let _ = session.set_selection_quiet(self.map.doc, sel.clone());
+        } else if let Some((_, sel)) = &job.at {
+            let _ = session.set_selection_quiet(self.map.doc, sel.clone());
+        }
+        self.map.step = Some(job.id.clone());
+        let ran = match job.undo {
+            Some(redo) => {
+                self.core.queue().push(if redo { GridEdit::Redo } else { GridEdit::Undo });
+                Ok(())
+            }
+            None => session.execute(&job.id, job.params.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        };
+        if let Err(e) = ran {
+            self.map.step = None;
+            self.core.step_release(Some(token));
+            self.step_job = None;
+            self.map.notices.push(e);
+            return;
+        }
+        let sent = {
+            let mut app = GridApp { session, map: &mut self.map };
+            self.core.step_flush(&mut app, StepUndo::Untracked)
+        };
+        self.map.step = None;
+        match sent {
+            Ok(StepSent::Sent { .. }) => {}
+            Ok(_) => self.end_step(None),
+            Err(e) => {
+                let why = e.why();
+                // A refusal the mapping already worded (an undo refused) is not told twice.
+                let worded = why == StepFailure::NotShared
+                    && self.map.notices.iter().any(|n| n == crate::step::UNDO_REFUSED_TEXT || n == crate::step::REDO_REFUSED_TEXT);
+                self.end_step(if worded { None } else { Some(why) });
+            }
+        }
+        self.after_pump(session);
+    }
+
+    /// Another editor's step this window is paused for: their display name.
+    #[must_use]
+    pub fn paused_by(&self) -> Option<String> {
+        self.core.paused().map(|p| p.holder.clone())
+    }
+
+    /// Whether this window has a step asked for or running.
+    #[must_use]
+    pub fn step_open(&self) -> bool {
+        self.step_job.is_some() || !self.step_queue.is_empty()
     }
 
     fn run_free(&mut self, session: &mut Session, id: &str, params: Json) -> Result<Ran, String> {
@@ -786,7 +988,15 @@ impl<H: Hub> GridLive<H> {
                 let who = self.holder_name(&holder);
                 self.map.notices.push(format!("{who} is still changing the sheet's structure. Your change was not made; try again in a moment."));
             }
-            Polled::LockLost { .. } => {
+            Polled::Refused { item, code, .. } => {
+                // The relay refused the structure lock outright (a later relay's code): nobody
+                // holds it, so the edit is not made and the queue is free again at once.
+                log::warn!("gridcraft-live: the structure lock was refused ({})", code.as_deref().unwrap_or("no code"));
+                self.ordered_open = false;
+                self.replay_unrun(&item);
+                self.map.notices.push(LOCK_LOST_UNRUN_TEXT.to_owned());
+            }
+            Polled::LockLost { .. } | Polled::RunRefused { .. } => {
                 if let Some(p) = self.deferred.take() {
                     // It never ran, but free edits made while it waited were under the lock too.
                     self.replay_unrun(&p);
@@ -918,7 +1128,21 @@ impl<H: Hub> GridLive<H> {
     /// Whether the host may offer `id` now: LOCAL and FREE commands (ordered ones from G9).
     #[must_use]
     pub fn allows(&self, id: &str) -> bool {
-        matches!(class(id), Class::Local | Class::Free | Class::Ordered)
+        match class(id) {
+            Class::Local | Class::Free | Class::Ordered => true,
+            Class::Step => self.steps_refusal().is_none(),
+            Class::NotYet => false,
+        }
+    }
+
+    /// Why `id` is not offered now, for the greyed control's tooltip; `None` when it is.
+    #[must_use]
+    pub fn refusal(&self, id: &str) -> Option<String> {
+        match class(id) {
+            Class::Local | Class::Free | Class::Ordered => None,
+            Class::Step => self.steps_refusal(),
+            Class::NotYet => Some(NOT_YET_TEXT.to_owned()),
+        }
     }
 
     #[must_use]
@@ -929,6 +1153,15 @@ impl<H: Hub> GridLive<H> {
     /// "Waiting for Bob's change…" while an ordered edit waits for another editor's lock.
     #[must_use]
     pub fn status_line(&self) -> Option<String> {
+        if let Some(p) = self.core.paused() {
+            return Some(PAUSED_TEXT.replace("{name}", &p.holder));
+        }
+        if let Some(who) = &self.step_waiting {
+            return Some(STEP_WAITING_TEXT.replace("{name}", who));
+        }
+        if self.step_job.is_some() {
+            return Some(STEP_MAKING_TEXT.to_owned());
+        }
         let holder = self.ordered.waiting_for()?;
         Some(format!("Waiting for {}'s change…", self.holder_name(holder)))
     }
@@ -1172,6 +1405,7 @@ pub fn workbook_from_state(base: &Workbook, state: &[u8], source: Option<Arc<dyn
 /// [`LiveError`] when the state does not decode.
 pub fn volatile_for(base: &Workbook, state: &[u8]) -> Result<Arc<dyn VolatileSource>, LiveError> {
     let doc = GridDoc::from_state(state)?;
-    let source: Arc<dyn VolatileSource> = LiveVolatile::new(&doc, base);
+    let base = crate::remote::effective(base, &doc.extras());
+    let source: Arc<dyn VolatileSource> = LiveVolatile::new(&doc, &base);
     Ok(source)
 }

@@ -15,6 +15,7 @@ pub mod cells;
 mod clash;
 pub mod desktop;
 pub mod doc;
+pub mod extras;
 pub mod gate;
 pub mod ids;
 pub mod kind;
@@ -32,6 +33,7 @@ pub mod schema;
 mod seed;
 pub mod session;
 pub mod split;
+mod step;
 pub mod styles;
 pub mod ticket;
 pub(crate) mod undo;
@@ -52,7 +54,11 @@ pub use local::{CELLS_MAX, TOO_MANY_CELLS_TEXT};
 pub use op::Op;
 pub use ops::{LINES_MAX, TOO_MANY_TEXT};
 pub use ordered::Tracked;
-pub use session::{BaseFile, CUT_CANCELLED_TEXT, GridLive, LIVE_REVISION, LiveFail, Peer, Ran, schema, volatile_for, workbook_from_state};
+pub use session::{
+    BaseFile, CUT_CANCELLED_TEXT, GridLive, LIVE_REVISION, LiveFail, PAUSED_TEXT, Peer, Ran, STEP_MAKING_TEXT, STEP_NO_SAVER_TEXT, STEP_OFFLINE_TEXT,
+    STEP_OLD_PEER_TEXT, STEP_RATE_TEXT, STEP_TOO_LARGE_TEXT, STEP_WAITING_TEXT, schema, volatile_for, workbook_from_state,
+};
+pub use step::{REDO_REFUSED_TEXT, STEP_FAILED_TEXT, UNDO_REFUSED_TEXT};
 pub use unmerged::{RECOVERY_TEXT, TAKE_BACK_TEXTS, UNMERGED_TEXT, UnmergedCopy, unmerged_name};
 pub use volatile::LiveVolatile;
 pub use worker::{GridWorkerLive, SERVICE_RESYNC_TEXT};

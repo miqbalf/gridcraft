@@ -198,12 +198,18 @@ impl Planner<'_> {
         if b == a {
             return Ok(());
         }
-        // Outline levels and collapsed groups are ordered edits, not shared in M1.
-        if (b.outline, b.collapsed) != (a.outline, a.collapsed) {
-            return refused();
-        }
         let base = base_line(self.base, i, axis, id);
         let sheet = layout.id;
+        // Outline levels and collapsed groups (Group, Ungroup, Show Detail): line parts `ol` and
+        // `co` since live revision 3.
+        if b.outline != a.outline {
+            let put = if a.outline == base.outline { Put::Reset } else { Put::Set(Json::from(a.outline)) };
+            plan.line(sheet, axis, line_key(id, "ol"), put);
+        }
+        if b.collapsed != a.collapsed {
+            let put = if a.collapsed == base.collapsed { Put::Reset } else { Put::Set(Json::Bool(a.collapsed)) };
+            plan.line(sheet, axis, line_key(id, "co"), put);
+        }
         if b.style != a.style {
             self.line_style(r, a.style, base.style, (sheet, axis, id), plan);
         }

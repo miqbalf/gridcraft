@@ -18,7 +18,7 @@ use crate::axis::{Axis, AxisKind, Insertion};
 use crate::ids::Id;
 use crate::op::Op;
 use crate::schema::{
-    CELLS, CINFO, COLS, COLS_X, FMT, META, META_BASE, META_EPOCH, META_SEED, OPS, RINFO, ROWS, ROWS_X, SHEET, SHEET_PARTS, SHEETS, STYLES,
+    CELLS, CINFO, COLS, COLS_X, EXTRAS, FMT, META, META_BASE, META_EPOCH, META_SEED, OPS, RINFO, ROWS, ROWS_X, SHEET, SHEET_PARTS, SHEETS, STYLES,
     axis_parts, hex, info_part,
 };
 
@@ -133,6 +133,10 @@ pub enum GridChange {
     Meta,
     /// A range rewrite's note or an answer to one (`crate::clash`): nothing to recalculate.
     Notes,
+    /// `"extras"` entries a step wrote (`crate::extras`): the workbook is rebuilt from the room.
+    Extras {
+        keys: Vec<String>,
+    },
 }
 
 /// A change the observers saw, before it is grouped.
@@ -147,6 +151,7 @@ enum Seen {
     Styles(Vec<String>),
     Meta,
     Notes,
+    Extras(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -156,6 +161,7 @@ struct Roots {
     sheet: MapRef,
     styles: MapRef,
     ops: ArrayRef,
+    extras: MapRef,
 }
 
 impl Roots {
@@ -166,6 +172,8 @@ impl Roots {
             sheet: doc.get_or_insert_map(SHEET),
             styles: doc.get_or_insert_map(STYLES),
             ops: doc.get_or_insert_array(OPS),
+            // A root adds no item to the document: the seed's bytes stay what they were.
+            extras: doc.get_or_insert_map(EXTRAS),
         }
     }
 
@@ -228,6 +236,11 @@ impl GridDoc {
                 found.push(Seen::Notes);
             }
             push_seen(&sink, found);
+        });
+        let sink = Arc::clone(&seen);
+        roots.extras.observe_deep(OBSERVER, move |txn, events| {
+            let keys: BTreeSet<String> = events.iter().flat_map(|e| event_keys(txn, e)).collect();
+            push_seen(&sink, vec![Seen::Extras(keys.into_iter().collect())]);
         });
         // No undo scope: every write is untracked (Ruling R3).
         let mut y = YReplica::assemble(doc, client, |_, _| {});
@@ -311,6 +324,20 @@ impl GridDoc {
     pub fn sheet_ids(&self) -> Vec<Id> {
         let txn = self.y.doc().transact();
         self.roots.sheets.iter(&txn).filter_map(|o| id_of_out(&o)).collect()
+    }
+
+    /// The JSON text under `key` in `"extras"`, if it holds one.
+    #[must_use]
+    pub fn extra(&self, key: &str) -> Option<String> {
+        let txn = self.y.doc().transact();
+        extra_of(&txn, &self.roots.extras, key)
+    }
+
+    /// Every `"extras"` entry that holds a JSON text, by key.
+    #[must_use]
+    pub fn extras(&self) -> BTreeMap<String, String> {
+        let txn = self.y.doc().transact();
+        self.roots.extras.keys(&txn).filter_map(|k| Some((k.to_owned(), extra_of(&txn, &self.roots.extras, k)?))).collect()
     }
 
     /// One axis of a sheet as stored, showing `limit` positions. A sheet the document does not
@@ -494,6 +521,7 @@ impl GridDoc {
         let mut parts: BTreeMap<(u8, Id, String), BTreeSet<String>> = BTreeMap::new();
         let mut styles = BTreeSet::new();
         let (mut meta, mut notes) = (false, false);
+        let mut extras = BTreeSet::new();
         for s in seen {
             match s {
                 Seen::Sheet { sheet, part, keys } => {
@@ -503,6 +531,7 @@ impl GridDoc {
                 Seen::Styles(keys) => styles.extend(keys),
                 Seen::Meta => meta = true,
                 Seen::Notes => notes = true,
+                Seen::Extras(keys) => extras.extend(keys),
             }
         }
         let mut axes = BTreeSet::new();
@@ -534,6 +563,9 @@ impl GridDoc {
         }
         if notes {
             out.push(GridChange::Notes);
+        }
+        if !extras.is_empty() {
+            out.push(GridChange::Extras { keys: extras.into_iter().collect() });
         }
         out
     }
@@ -820,6 +852,35 @@ impl GridTxn<'_> {
         }
     }
 
+    /// Write (`Some`) or remove (`None`, the file's value shows again) an `"extras"` entry.
+    pub fn set_extra(&mut self, key: &str, json: Option<&str>) {
+        match json {
+            Some(j) => {
+                self.roots.extras.insert(&mut self.txn, key, Any::String(Arc::from(j)));
+            }
+            None => {
+                self.roots.extras.remove(&mut self.txn, key);
+            }
+        }
+    }
+
+    /// Give the document a sheet map for `sheet` with every part (a sheet a step added). A
+    /// sheet it holds already is left as it is. Only a step (one writer, under the room's step
+    /// lock) adds sheets, so no two peers make the same nested type at once.
+    pub fn add_sheet(&mut self, sheet: Id) {
+        if self.roots.sheet(&self.txn, sheet).is_some() {
+            return;
+        }
+        let m = self.roots.sheet.insert(&mut self.txn, sheet.text(), MapPrelim::default());
+        for part in SHEET_PARTS {
+            if part == ROWS || part == COLS {
+                m.insert(&mut self.txn, part, ArrayPrelim::default());
+            } else {
+                m.insert(&mut self.txn, part, MapPrelim::default());
+            }
+        }
+    }
+
     /// Append an entry to the op log.
     pub fn push_op(&mut self, op: &Op) {
         let len = self.roots.ops.len(&self.txn);
@@ -873,6 +934,14 @@ fn sheet_change(txn: &TransactionMut, e: &Event) -> Option<Seen> {
     };
     let keys = if part.as_deref().is_some_and(|p| [CELLS, FMT, RINFO, CINFO].contains(&p)) { event_keys(txn, e) } else { Vec::new() };
     Some(Seen::Sheet { sheet, part, keys })
+}
+
+/// The JSON text an `"extras"` key holds; a value of another kind reads as none.
+fn extra_of<T: ReadTxn>(txn: &T, map: &MapRef, key: &str) -> Option<String> {
+    match map.get(txn, key) {
+        Some(Out::Any(Any::String(s))) => Some(s.to_string()),
+        _ => None,
+    }
 }
 
 fn id_any(id: Id) -> Result<Any, LiveError> {

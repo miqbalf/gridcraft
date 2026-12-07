@@ -1,8 +1,13 @@
 //! The layout: each sheet's row and column axes, read from the document over the base.
 //!
-//! In M1 the sheets are the base file's (no sheet is added, removed or renamed live), so a
-//! sheet's id is `Id::base(index)` and its name is the base sheet's. A cell's content key is its
-//! slot: `cell_key(row id, col id)`.
+//! A base file's sheet has the id `Id::base(index)` and its name is the base sheet's. Since live
+//! revision 3 an exclusive step can add, remove, rename and move tabs (`crate::extras`): the
+//! workbook a room is built on is then the base with the room's tab list applied, and each of its
+//! sheets carries its room id in a small registry by sheet uid ([`tag_sheet`], [`sheet_id`]). A
+//! cell's content key is its slot: `cell_key(row id, col id)`.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
 use gridcraft_model::workbook::Workbook;
@@ -11,6 +16,24 @@ use crate::axis::{Axis, AxisKind};
 use crate::doc::GridDoc;
 use crate::ids::Id;
 use gridcraft_formula::ids::{Lookup, Resolver};
+
+/// Room ids of sheets that are not at their base index (a tab list a step wrote), by sheet uid.
+fn registry() -> &'static Mutex<HashMap<u64, Id>> {
+    static IDS: OnceLock<Mutex<HashMap<u64, Id>>> = OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Notes that `sheet` (in a workbook built on a room's tab list) is the room's sheet `id`.
+pub fn tag_sheet(sheet: &gridcraft_model::Sheet, id: Id) {
+    registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sheet.uid.get(), id);
+}
+
+/// The room id of sheet `i` of `wb`: the tag a tab list gave it, else its base id.
+#[must_use]
+pub fn sheet_id(wb: &Workbook, i: usize) -> Id {
+    let tagged = wb.sheets.get(i).and_then(|s| registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&s.uid.get()).copied());
+    tagged.unwrap_or_else(|| Id::base(u32::try_from(i).unwrap_or(u32::MAX)))
+}
 
 /// One sheet's axes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,14 +89,14 @@ impl Layout {
             .sheets
             .iter()
             .enumerate()
-            .filter_map(|(i, sheet)| {
-                let id = Id::base(u32::try_from(i).ok()?);
-                Some(SheetLayout {
+            .map(|(i, sheet)| {
+                let id = sheet_id(base, i);
+                SheetLayout {
                     id,
                     name: sheet.name.clone(),
                     rows: doc.axis(id, AxisKind::Rows, MAX_ROWS),
                     cols: doc.axis(id, AxisKind::Cols, MAX_COLS),
-                })
+                }
             })
             .collect();
         Layout { sheets }
@@ -86,14 +109,7 @@ impl Layout {
             .sheets
             .iter()
             .enumerate()
-            .filter_map(|(i, sheet)| {
-                Some(SheetLayout {
-                    id: Id::base(u32::try_from(i).ok()?),
-                    name: sheet.name.clone(),
-                    rows: Axis::base(MAX_ROWS),
-                    cols: Axis::base(MAX_COLS),
-                })
-            })
+            .map(|(i, sheet)| SheetLayout { id: sheet_id(base, i), name: sheet.name.clone(), rows: Axis::base(MAX_ROWS), cols: Axis::base(MAX_COLS) })
             .collect();
         Layout { sheets }
     }

@@ -18,7 +18,7 @@ use crate::layout::Layout;
 use crate::local::Planner;
 use crate::op::Op;
 use crate::ops::{Author, Step, apply_ops, ensure_index, formula_source, replay_before, reprint, undeleted_targets};
-use crate::remote::{Ctx, Targets, apply, build};
+use crate::remote::{Ctx, Targets, apply};
 use crate::reprint::RefIndex;
 use crate::split::{Plan, Put};
 use crate::styles::StyleHash;
@@ -34,7 +34,20 @@ const MINE_MAX: usize = 200_000;
 pub(crate) struct Mapping {
     /// The engine document's uid.
     pub doc: u64,
+    /// The workbook the room is built on: the file as opened with the room's tab list applied
+    /// (`crate::extras`; the file itself until a step changes the tabs). Engine sheet `i` is
+    /// `base` sheet `i`.
     pub base: Arc<Workbook>,
+    /// The file as opened.
+    pub file: Arc<Workbook>,
+    /// The room's tab list `base` was made for (`None`: the file's own tabs).
+    pub list: Option<Vec<crate::extras::SheetEntry>>,
+    /// The command running as an exclusive step now, between its run and its send: the mapping
+    /// shares everything it changed (`crate::step`).
+    pub step: Option<String>,
+    /// An Undo (`false`) or Redo (`true`) of an exclusive step was asked for outside a step: the
+    /// session runs it as one.
+    pub step_undo: Option<bool>,
     /// Never assign this directly: use [`GridApp::set_layout`].
     pub layout: Layout,
     /// The revision of `layout` inside `vol`, set by `set_layout`.
@@ -126,6 +139,11 @@ pub(crate) struct Mapping {
 }
 
 impl Mapping {
+    /// The file as opened, which the room's state is laid over.
+    pub(crate) fn opened(&self) -> &Arc<Workbook> {
+        &self.file
+    }
+
     /// Keeps `state` (the replica with local edits the room lacks) for the unmerged copy. The
     /// person is told once the copy is built ([`crate::GridLive::take_unmerged`]), never before.
     pub(crate) fn keep_unmerged(&mut self, state: Vec<u8>) {
@@ -209,7 +227,11 @@ impl Mapping {
         Mapping {
             doc,
             has_random: crate::local::has_random(&base),
+            file: base.clone(),
             base,
+            list: None,
+            step: None,
+            step_undo: None,
             layout,
             layout_rev,
             uid: uid.to_owned(),
@@ -333,10 +355,14 @@ impl GridApp<'_> {
     }
 
     fn local_inner(&mut self, replica: &mut GridDoc, edits: &[GridEdit]) -> Result<Vec<Vec<u8>>, LocalError> {
+        // An exclusive step: the whole change, against the room's workbook (`crate::step`).
+        let prepared = crate::step::prepare_if_open(self.map, replica, edits)?;
+        let synthetic: Vec<GridEdit> = prepared.iter().map(|p| GridEdit::Command(Box::new(p.report.clone()))).collect();
+        let edits: &[GridEdit] = crate::step::edits_of(&synthetic, edits);
         let GridApp { session, map: m } = self;
         let mut plan = Plan::default();
         let mut steps: Vec<Step> = Vec::new();
-        let mut layout = m.layout.clone();
+        let (mut layout, step_base) = crate::step::frame(m, prepared.as_ref());
         let mut minted = m.lines_minted;
         let (mut calculate, mut random, mut resync, mut ordered) = (false, false, false, false);
         // A range rewrite run now leaves a note for peers editing in its range (`crate::clash`).
@@ -387,7 +413,7 @@ impl GridApp<'_> {
                         Some(wb)
                     };
                     let mut planner = Planner {
-                        base: &m.base,
+                        base: &step_base,
                         layout: &layout,
                         doc: replica,
                         uid: &m.uid,
@@ -405,7 +431,10 @@ impl GridApp<'_> {
                     planner.report(r, &mut plan)?;
                     random |= planner.random;
                     resync |= planner.resync;
-                    if let Some((note, old)) = rewrite_note(m, &layout, replica, r, replay.is_none(), &notes, !unapplied.is_empty()) {
+                    // A step leaves no range note: the room is drained and paused around it.
+                    if let Some((note, old)) =
+                        rewrite_note(m, &layout, replica, r, replay.is_none(), &notes, !unapplied.is_empty()).filter(|_| prepared.is_none())
+                    {
                         notes.push(note);
                         stale.extend(old);
                     }
@@ -458,7 +487,8 @@ impl GridApp<'_> {
         m.has_random |= random;
         m.resync_wanted |= resync;
         plan.epoch = calculate || (m.has_random && !plan.is_empty());
-        if plan.is_empty() && steps.is_empty() {
+        let (step_extras, new_sheets, extra_befores) = step_values(replica, prepared.as_ref());
+        if nothing_to_write(&plan, &steps, &step_extras) {
             return Ok(Vec::new());
         }
         let epoch = plan.epoch;
@@ -491,6 +521,7 @@ impl GridApp<'_> {
                         for s in &steps {
                             s.write(t);
                         }
+                        crate::step::write_values(t, &new_sheets, &step_extras);
                     }
                     chunk.write(t, &m.uid);
                     if n == 0 {
@@ -540,6 +571,7 @@ impl GridApp<'_> {
             }
             updates.push(update);
         }
+        extras_written(replica, &step_extras, &extra_befores, &mut writes);
         // One command is one undo step, however many updates it took.
         let replay = m.replay.take();
         if let Some(Replay { step: UndoStep::Ordered { writes: old, .. }, .. }) = &replay
@@ -574,6 +606,7 @@ impl GridApp<'_> {
             (None, _) => {}
         }
         m.sent.push(SentCommand { group, updates: updates.len() });
+        step_sent(m, prepared.as_ref());
         if ordered {
             m.set_layout(layout);
             m.lines_minted = minted;
@@ -785,6 +818,22 @@ impl GridApp<'_> {
             m.undo.put_back(UndoStep::Free { writes }, redo);
             return Err(LocalError::Refused(crate::gate::NOT_YET_TEXT.to_owned()));
         }
+        if writes.iter().any(|w| w.root == Root::Extra) {
+            if m.step.is_none() {
+                // An exclusive step's undo is a step too: the session asks for the room's step
+                // lock and runs it then (steps design row 15).
+                m.undo.put_back(UndoStep::Free { writes }, redo);
+                m.step_undo = Some(redo);
+                return Ok(Vec::new());
+            }
+            // Refused whole when another editor changed what the step changed since.
+            if writes.iter().any(|w| w.root == Root::Extra && undo::read(replica, w.root, w.sheet, &w.key) != w.after) {
+                m.undo.put_back(UndoStep::Free { writes }, redo);
+                let text = if redo { crate::step::REDO_REFUSED_TEXT } else { crate::step::UNDO_REFUSED_TEXT };
+                m.notices.push(text.to_owned());
+                return Err(LocalError::Refused(text.to_owned()));
+            }
+        }
         m.group += 1;
         let group = m.group;
         let r = revert(replica, m, group, &writes)?;
@@ -802,6 +851,38 @@ impl GridApp<'_> {
             self.apply(replica, &changes).map_err(LocalError::Failed)?;
         }
         Ok(r.updates)
+    }
+}
+
+fn nothing_to_write(plan: &Plan, steps: &[Step], values: &[(String, String)]) -> bool {
+    plan.is_empty() && steps.is_empty() && values.is_empty()
+}
+
+/// A step's `"extras"` values, the sheets it adds, and what those keys hold before it.
+type StepValues = (Vec<(String, String)>, Vec<Id>, Vec<Entry<Value>>);
+
+fn step_values(replica: &GridDoc, prepared: Option<&crate::step::Prepared>) -> StepValues {
+    let Some(p) = prepared else { return (Vec::new(), Vec::new(), Vec::new()) };
+    let befores = p.extras.iter().map(|(k, _)| undo::read(replica, Root::Extra, Id(0), k)).collect();
+    (p.extras.clone(), p.new_sheets.clone(), befores)
+}
+
+/// The `"extras"` keys a step changed, for its undo entry.
+fn extras_written(replica: &GridDoc, values: &[(String, String)], befores: &[Entry<Value>], writes: &mut Vec<KeyWrite>) {
+    for ((k, _), before) in values.iter().zip(befores) {
+        let after = undo::read(replica, Root::Extra, Id(0), k);
+        if after != *before {
+            writes.push(KeyWrite { root: Root::Extra, sheet: Id(0), key: k.clone(), before: before.clone(), after });
+        }
+    }
+}
+
+/// After a step's writes: its minted ids are counted, and its author rebuilds from the room
+/// too, so every window shows what the room holds (its tabs and their ids included).
+fn step_sent(m: &mut Mapping, prepared: Option<&crate::step::Prepared>) {
+    if let Some(p) = prepared {
+        m.lines_minted = p.minted;
+        m.resync_wanted = true;
     }
 }
 
@@ -949,6 +1030,7 @@ fn place(layout: &Layout, root: Root, sheet: Id, key: &str) -> String {
             "defh" => "the default row height".to_owned(),
             _ => "a sheet setting".to_owned(),
         },
+        Root::Extra => "the sheets".to_owned(),
     }
 }
 
@@ -1057,6 +1139,11 @@ impl LiveApp<Grid> for GridApp<'_> {
             return Ok(());
         }
         let t = Targets::from_changes(&m.layout, replica, &all, &mut m.unresolved);
+        if t.extras {
+            // Another editor's step: the workbook is rebuilt from the room, its tabs, sheet
+            // parts and settings included (a step is rare; the rebuild keeps the view).
+            return self.resync(replica);
+        }
         if t.layout || replica.ops_len() > m.applied_ops {
             return self.apply_ordered(replica, all, t);
         }
@@ -1092,15 +1179,24 @@ impl LiveApp<Grid> for GridApp<'_> {
         }
         self.session.cancel_copy_mode_for(self.map.doc);
         let held = self.map.layout.clone();
+        let held_base = (self.map.base.clone(), self.map.list.clone());
+        let extras = replica.extras();
+        let list = crate::extras::sheet_list(&extras);
+        if list != self.map.list {
+            // A step changed the tabs: the room is built on the file with its list applied.
+            self.map.base = Arc::new(crate::remote::effective(&self.map.file, &extras));
+            self.map.list = list;
+        }
         self.set_layout(Layout::from_doc(replica, &self.map.base));
         let m = &mut *self.map;
         m.index.clear();
         m.recent.clear();
         m.vol.follow(replica);
         let source: Arc<dyn gridcraft_calc::VolatileSource> = m.vol.clone();
-        let fresh = match build(&m.base, replica, Some(source)) {
+        let fresh = match crate::remote::build_with(&m.file, replica, &extras, Some(source)) {
             Ok(wb) => wb,
             Err(e) => {
+                (self.map.base, self.map.list) = held_base;
                 self.set_layout(held);
                 return Err(e.to_string());
             }

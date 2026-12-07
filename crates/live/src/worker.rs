@@ -81,7 +81,7 @@ impl<H: Hub> GridWorkerLive<H> {
     /// The workbook as opened, which a save lays the room's state over.
     #[must_use]
     pub fn base(&self) -> &Arc<Workbook> {
-        &self.map.base
+        self.map.opened()
     }
 
     /// The sheets as the room has them now (copy-on-write: a sheet no edit touched keeps its

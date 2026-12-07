@@ -45,6 +45,9 @@ pub enum Root {
     Line(AxisKind),
     /// A sheet property; the key is its name.
     Prop,
+    /// An `"extras"` entry an exclusive step wrote (`crate::extras`); the key is the entry's,
+    /// the sheet is unused (`Id(0)`). A step holding one is undone and redone as a step.
+    Extra,
 }
 
 /// One key a command wrote: what it held before, and what it held right after.
@@ -204,6 +207,7 @@ fn key_of(w: &KeyWrite) -> (u8, Id, &str) {
         Root::Line(AxisKind::Rows) => 2,
         Root::Line(AxisKind::Cols) => 3,
         Root::Prop => 4,
+        Root::Extra => 5,
     };
     (rank, w.sheet, w.key.as_str())
 }
@@ -371,6 +375,7 @@ pub fn read(doc: &GridDoc, root: Root, sheet: Id, key: &str) -> Entry<Value> {
             Some(v) => Entry::Set(v),
             None => Entry::Absent,
         },
+        Root::Extra => doc.extra(key).map_or(Entry::Absent, |j| Entry::Set(Value::String(j))),
     }
 }
 
@@ -392,6 +397,8 @@ pub(crate) fn write(t: &mut GridTxn, root: Root, sheet: Id, key: &str, e: &Entry
         (Root::Prop, Entry::Set(v)) => t.set_sheet_prop(sheet, key, v.clone()),
         (Root::Prop, Entry::Cleared) => t.set_sheet_prop(sheet, key, Value::Null),
         (Root::Prop, Entry::Absent) => t.reset_sheet_prop(sheet, key),
+        (Root::Extra, Entry::Set(Value::String(j))) => t.set_extra(key, Some(j)),
+        (Root::Extra, _) => t.set_extra(key, None),
     }
 }
 
@@ -413,6 +420,7 @@ pub(crate) fn changes_of(keys: &[(Root, Id, String)]) -> Vec<GridChange> {
         Root::Line(AxisKind::Rows) => 2,
         Root::Line(AxisKind::Cols) => 3,
         Root::Prop => 4,
+        Root::Extra => 5,
     };
     let mut by: BTreeMap<(u8, Id), (Root, Vec<String>)> = BTreeMap::new();
     for (root, sheet, key) in keys {
@@ -424,6 +432,7 @@ pub(crate) fn changes_of(keys: &[(Root, Id, String)]) -> Vec<GridChange> {
             Root::Fmt => GridChange::Formats { sheet, keys },
             Root::Line(axis) => GridChange::Lines { sheet, axis, keys },
             Root::Prop => GridChange::SheetProps { sheet },
+            Root::Extra => GridChange::Extras { keys },
         })
         .collect()
 }

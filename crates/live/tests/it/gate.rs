@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use craft_live::Access;
-use gridcraft_live::gate::{self, FREE, LOCAL, NOT_YET, ORDERED};
+use gridcraft_live::gate::{self, FREE, LOCAL, NOT_YET, ORDERED, STEP};
 use gridcraft_live::{BaseFile, GridLive, LiveFail, NOT_YET_TEXT, Ran};
 use serde_json::json;
 
@@ -44,11 +44,13 @@ fn every_catalog_command_is_classified_once() {
     for id in &ids {
         assert_eq!(gate::tables_holding(id), 1, "{id} is in exactly one table");
     }
-    for table in [FREE, ORDERED, LOCAL, NOT_YET] {
+    assert!(NOT_YET.is_empty(), "owner: no command is greyed out while live; every one is free, ordered, local or a step");
+    for table in [FREE, ORDERED, LOCAL, STEP, NOT_YET] {
         assert!(table.windows(2).all(|w| w[0] < w[1]), "tables are sorted and hold no duplicates");
         assert!(table.iter().all(|id| ids.contains(id)), "no table names a command that does not exist");
     }
     assert_eq!(gate::tables_holding("no.such.command"), 0);
+    assert!(gate::SLOW.iter().all(|id| gate::class(id) == gate::Class::Step), "only steps ask for the slow lease");
     assert_eq!(gate::class("no.such.command"), gate::Class::NotYet, "an unknown command is refused");
 }
 

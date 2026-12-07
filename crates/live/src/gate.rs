@@ -1,11 +1,16 @@
-//! The command gate. Every command id is in exactly one of four tables:
+//! The command gate. Every command id is in exactly one of five tables:
 //!
 //! - [`FREE`]: runs now; its changes are shared as free writes (cells, formats, sizes, hidden).
 //! - [`ORDERED`]: changes the rows or columns themselves; runs through the structure lock (G9).
 //!   Insert and Delete Cells with a whole-row or whole-column shift, and Insert Copied Cells of
 //!   copied rows or columns, are in [`FREE`] but take this path ([`crate::ordered::routed`]).
 //! - [`LOCAL`]: changes nothing shared (selection, view, windows, files, clipboard, queries).
-//! - [`NOT_YET`]: a later milestone shares it; refused while editing live with [`NOT_YET_TEXT`].
+//! - [`STEP`]: everything else that changes the workbook. It runs as an exclusive step (steps
+//!   design 2.10, 12): the room's step lock, the other editors pause, the command runs once on the
+//!   whole workbook and its change goes out as one ordered op (cells as free writes, the rest in
+//!   `extras`, see [`crate::extras`]). Owner decision: no command is greyed out while live.
+//! - [`NOT_YET`]: refused while editing live with [`NOT_YET_TEXT`]. Empty: kept so a command that
+//!   cannot be shared at all has a place to go, with its reason.
 //!
 //! An id in no table (a command added later) is refused like [`NOT_YET`]. The tables are checked
 //! against the engine's command list and the ribbon catalog by a test, so a new command cannot
@@ -21,7 +26,21 @@ pub enum Class {
     Free,
     Ordered,
     Local,
+    Step,
     NotYet,
+}
+
+/// The step kind every GridCraft step names (the other editors' bar says "{name} is changing
+/// the sheets…").
+pub const STEP_KIND: &str = "sheet";
+
+/// Step commands that may take longer than the normal lease: the relay grants the slow one.
+pub const SLOW: &[&str] = &["data.refreshAll", "data.solver", "data.solverReport", "pivot.refresh"];
+
+/// Whether step command `id` asks for the slow lease.
+#[must_use]
+pub fn is_slow(id: &str) -> bool {
+    SLOW.contains(&id)
 }
 
 /// The table `id` is in; an unknown id is [`Class::NotYet`].
@@ -33,15 +52,17 @@ pub fn class(id: &str) -> Class {
         Class::Ordered
     } else if LOCAL.binary_search(&id).is_ok() {
         Class::Local
+    } else if STEP.binary_search(&id).is_ok() {
+        Class::Step
     } else {
         Class::NotYet
     }
 }
 
-/// How many of the four tables hold `id` (a test wants exactly one).
+/// How many of the five tables hold `id` (a test wants exactly one).
 #[must_use]
 pub fn tables_holding(id: &str) -> usize {
-    [FREE, ORDERED, LOCAL, NOT_YET].iter().filter(|t| t.binary_search(&id).is_ok()).count()
+    [FREE, ORDERED, LOCAL, STEP, NOT_YET].iter().filter(|t| t.binary_search(&id).is_ok()).count()
 }
 
 pub const FREE: &[&str] = &[
@@ -266,8 +287,11 @@ pub const LOCAL: &[&str] = &[
     "window.list",
 ];
 
-/// Everything else: a later milestone shares it, so it is refused while editing live.
-pub const NOT_YET: &[&str] = &[
+/// Commands that cannot be shared at all yet: refused while editing live. None today.
+pub const NOT_YET: &[&str] = &[];
+
+/// Everything else that changes the workbook: runs as an exclusive step.
+pub const STEP: &[&str] = &[
     "arrange.align",
     "arrange.bringForward",
     "arrange.group",

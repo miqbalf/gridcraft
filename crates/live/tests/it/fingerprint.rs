@@ -51,3 +51,20 @@ pub fn diff(a: &str, b: &str) -> String {
     }
     out.join("\n")
 }
+
+/// [`finger`] and everything an exclusive step shares besides cells: the tabs' names and every
+/// sheet and workbook part of `gridcraft_live::extras`.
+pub fn whole(wb: &Workbook) -> String {
+    use gridcraft_live::extras::{SHEET_PARTS, WB_PARTS, sheet_part, wb_part};
+    let mut out = finger(wb);
+    for s in &wb.sheets {
+        out.push_str(&format!("tab {}\n", s.name));
+        for (part, _) in SHEET_PARTS {
+            out.push_str(&format!("  {part} {}\n", sheet_part(s, part)));
+        }
+    }
+    for (part, _) in WB_PARTS {
+        out.push_str(&format!("wb {part} {}\n", wb_part(wb, part)));
+    }
+    out
+}

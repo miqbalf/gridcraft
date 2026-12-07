@@ -636,35 +636,60 @@ impl RemoteCtx<'_> {
     /// second counted after the first) into one call, or they merge into a single area; make one
     /// call per edit. Refused (nothing changes) outside the grid.
     pub fn delete_lines(&mut self, sheet: usize, axis: Axis, areas: &[(u32, u32)]) -> Result<()> {
-        let limit = if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS };
-        let mut spans: Vec<(u32, u32)> = Vec::with_capacity(areas.len());
-        for &(a, b) in areas {
-            let (a, b) = (a.min(b), a.max(b));
-            if b >= limit {
-                return refuse("a remote delete names lines outside the grid");
-            }
-            spans.push((a, b));
-        }
-        spans.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::new();
-        for (a, b) in spans {
-            match merged.last_mut() {
-                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        // Last area first, as the local command applies them.
-        let areas: Vec<(u32, u32)> = merged.into_iter().rev().map(|(a, b)| (a, b - a + 1)).collect();
-        if areas.is_empty() {
+        let mut wb = self.wb.clone();
+        if !delete_lines_from(&mut wb, sheet, axis, areas)? {
             return Ok(());
         }
-        let mut wb = self.wb.clone();
-        crate::cmd::sheet::delete_lines_in(&mut wb, sheet, axis, &areas)?;
         self.wb = wb;
         self.recalc_all = true;
         self.lines = true;
         Ok(())
     }
+
+    /// The workbook to change in place: a sheet's features or a workbook setting another
+    /// editor's exclusive step wrote. Everything is recalculated afterwards.
+    pub fn workbook_mut(&mut self) -> &mut Workbook {
+        self.recalc_all = true;
+        self.lines = true;
+        &mut self.wb
+    }
+}
+
+/// Inserts `count` lines before `at` on `sheet` of `wb` as a local insert does (cells, line
+/// information, the sheet's features and every reference move), with no session: live editing
+/// uses it to move a value written in an older row and column frame into the current one.
+pub fn insert_lines_into(wb: &mut Workbook, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+    crate::cmd::sheet::insert_lines_in(wb, sheet, axis, at, count).map(|_| ())
+}
+
+/// Deletes the inclusive `(first, last)` areas of lines on `sheet` of `wb`, all in the frame
+/// before the delete (see [`RemoteCtx::delete_lines`]), with no session. `Ok(false)` when there
+/// was nothing to delete.
+pub fn delete_lines_from(wb: &mut Workbook, sheet: usize, axis: Axis, areas: &[(u32, u32)]) -> Result<bool> {
+    let limit = if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS };
+    let mut spans: Vec<(u32, u32)> = Vec::with_capacity(areas.len());
+    for &(a, b) in areas {
+        let (a, b) = (a.min(b), a.max(b));
+        if b >= limit {
+            return refuse("a remote delete names lines outside the grid");
+        }
+        spans.push((a, b));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    // Last area first, as the local command applies them.
+    let areas: Vec<(u32, u32)> = merged.into_iter().rev().map(|(a, b)| (a, b - a + 1)).collect();
+    if areas.is_empty() {
+        return Ok(false);
+    }
+    crate::cmd::sheet::delete_lines_in(wb, sheet, axis, &areas)?;
+    Ok(true)
 }
 
 impl Session {

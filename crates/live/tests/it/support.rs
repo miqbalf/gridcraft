@@ -163,6 +163,10 @@ pub struct Room {
     pub relay: MemRelay,
     pub peers: Vec<Peer>,
     pub bytes: Vec<u8>,
+    /// The capabilities editors name when they join (`["steps"]` in a room that takes steps).
+    pub caps: Vec<&'static str>,
+    /// A document service that saves steps (cap `step`), drained at every pump.
+    pub saver: Option<MemHub>,
 }
 
 pub const FILE: &str = "book.xlsx";
@@ -200,8 +204,26 @@ impl Room {
         Room::with(n, base_bytes(false), None)
     }
 
+    /// A room whose relay keeps the step rules, with a saver that names `step` and `n` editors
+    /// that name `steps`: exclusive steps are available.
+    pub fn with_steps(n: usize) -> Room {
+        Room::stepping(n, base_bytes(false))
+    }
+
+    /// [`Room::with_steps`] on `bytes`.
+    pub fn stepping(n: usize, bytes: Vec<u8>) -> Room {
+        let relay = MemRelay::with_steps();
+        let saver = relay.connect_with_caps(craft_live::SERVICE_UID, "Service", true, &["step"]);
+        let mut room = Room { relay, peers: Vec::new(), bytes, caps: vec!["steps"], saver: Some(saver) };
+        for name in NAMES.iter().take(n) {
+            room.join(name, Access::Edit, None);
+        }
+        room.settle();
+        room
+    }
+
     pub fn with(n: usize, bytes: Vec<u8>, hash: Option<StyleHash>) -> Room {
-        let mut room = Room { relay: MemRelay::new(), peers: Vec::new(), bytes };
+        let mut room = Room { relay: MemRelay::new(), peers: Vec::new(), bytes, caps: Vec::new(), saver: None };
         for name in NAMES.iter().take(n) {
             room.join(name, Access::Edit, hash);
         }
@@ -211,7 +233,8 @@ impl Room {
 
     pub fn join(&mut self, name: &str, access: Access, hash: Option<StyleHash>) -> usize {
         let uid = name.to_lowercase();
-        let hub = self.relay.connect(&uid, name, access == Access::Edit);
+        let caps = self.caps.clone();
+        let hub = self.relay.connect_with_caps(&uid, name, access == Access::Edit, &caps);
         let sizes = Rc::new(RefCell::new(Vec::new()));
         let fenced = Rc::new(RefCell::new(Vec::new()));
         let locals = Rc::new(RefCell::new(Vec::new()));
@@ -223,7 +246,7 @@ impl Room {
         let (relay, again, display, edit, gate) = (self.relay.clone(), uid.clone(), name.to_owned(), access == Access::Edit, hold_join.clone());
         let hub = Gated { mem: hub, hold: None, held: Vec::new() };
         let hub = Handover::new(hub, move |_: &craft_collab::Reopen<'_>| {
-            Ok(Gated { mem: relay.connect(&again, &display, edit), hold: Some(gate.clone()), held: Vec::new() })
+            Ok(Gated { mem: relay.connect_with_caps(&again, &display, edit, &caps), hold: Some(gate.clone()), held: Vec::new() })
         });
         let hub = SpyHub {
             inner: hub,
@@ -260,6 +283,9 @@ impl Room {
     }
 
     pub fn pump(&mut self, i: usize) {
+        if let Some(s) = self.saver.as_mut() {
+            let _ = s.poll();
+        }
         let p = &mut self.peers[i];
         p.live.pump(&mut p.session);
         let n = p.live.take_notices();
