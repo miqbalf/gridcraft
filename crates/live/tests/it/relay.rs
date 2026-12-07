@@ -595,11 +595,14 @@ async fn a_desktop_window_rejoins_on_its_renewed_ticket_after_a_relay_restart() 
     let _ = std::fs::remove_dir_all(&desk.dir);
 }
 
-/// The relay pins a room to the schema of its first join: a peer of the old live revision
-/// (`gridcraft/1_<build>`, which writes a clear as `null`) is refused from a room this build opened.
+/// A peer of the old live revision (`gridcraft/1_<build>`) names the same family as this build:
+/// since collab-craft 205fb6d (lane SC) the relay admits it (it pins rooms by family), and keeps
+/// steps off while it is there; a room that already holds steps refuses it
+/// (`a_step_through_the_relay_reaches_everyone_and_the_saved_file`). A second peer of this build
+/// is let in too.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs relay"]
-async fn an_old_revision_peer_is_refused() {
+async fn an_old_revision_peer_is_admitted_to_a_room_without_steps() {
     let (relay, secret, room, file) = setup();
     let mut cs = vec![Client::join(&relay, &secret, &room, "alice", &file).await];
     until(&mut cs, 20, "the first client Live", all_live).await;
@@ -617,9 +620,7 @@ async fn an_old_revision_peer_is_refused() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(seen.iter().any(|m| m.refuses_connection() == Some(craft_collab::REFUSED_SCHEMA)), "the old revision was let in: {seen:?}");
-    assert!(!seen.iter().any(|m| matches!(m, ServerMsg::Joined { .. })), "{seen:?}");
-    // A second peer of this build is let in.
+    assert!(seen.iter().any(|m| matches!(m, ServerMsg::Joined { .. })), "the old revision was refused: {seen:?}");
     cs.push(Client::join(&relay, &secret, &room, "bob", &file).await);
     until(&mut cs, 20, "both clients Live", all_live).await;
 }
@@ -707,4 +708,52 @@ async fn a_step_through_the_relay_reaches_everyone_and_the_saved_file() {
     assert!(matches!(olga.status(), LiveStatus::Refused(t) if t == told), "{:?}", olga.status());
     assert!(s.active().is_some_and(|d| d.wb.sheet(0).is_some()), "the file is still open in the older window");
     assert!(cs[0].live.steps_refusal().is_none(), "steps stay on for the others");
+}
+
+/// Round 3: a step that writes no `extras` (Group writes only outline line parts), then a relay
+/// restart (`CRAFT_TEST_RESTART_CMD`): the restarted relay creates the room again from nothing
+/// but still knows it holds step content (its mark in Valkey), so an editor of an older build is
+/// refused at the join with the update text.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs relay"]
+async fn an_older_editor_is_refused_after_a_relay_restart() {
+    let (relay, secret, room, file) = setup();
+    let restart = env("CRAFT_TEST_RESTART_CMD");
+    let svc_token = ticket_with(&secret, &room, craft_live::SERVICE_UID, &format!("svc-{}", now()), 7);
+    let svc_hub = NativeHub::connect_with_caps(&relay, &svc_token, None, Some(&schema()), &["step"]).await.expect("the service joins");
+    let fb = BaseFile { bytes: &file, name: FILE, expected_sha256: None };
+    let mut worker = gridcraft_live::GridWorkerLive::start(svc_hub, &format!("doc:{room}"), &fb, Access::Edit, craft_live::SERVICE_UID)
+        .expect("the service starts");
+    let mut cs = vec![step_client(&relay, &secret, &room, "alice", &file).await];
+    let end = mono() + Duration::from_secs(30);
+    while cs[0].live.steps_refusal().is_some() {
+        worker.pump();
+        pump_all(&mut cs);
+        assert!(mono() < end, "steps never became available");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(cs[0].run("data.group", json!({"rows": "2:4"})));
+    let end = mono() + Duration::from_secs(30);
+    while cs[0].live.step_open() {
+        worker.pump();
+        pump_all(&mut cs);
+        assert!(mono() < end, "the step did not land");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(cs[0].live.replica().unwrap().extras().is_empty(), "the step wrote no extras: only the mark can tell");
+    let out = std::process::Command::new("sh").arg("-c").arg(restart).output().unwrap();
+    assert!(out.status.success(), "the restart command failed");
+    let old_token = ticket_with(&secret, &room, "olga", &format!("olga-{}", now()), 7);
+    let old_schema = schema().replace(&format!("_r{}_", gridcraft_live::LIVE_REVISION), "_r2_");
+    let old_hub = NativeHub::connect_as(&relay, &old_token, None, Some(&old_schema)).await.expect("the socket opens");
+    let mut s = Session::new();
+    let mut olga = GridLive::start(old_hub, &format!("doc:{room}"), &fb, Access::Edit, "olga", &mut s).expect("the file opens");
+    let told = "This file was changed with a newer udinCraft. Update udinCraft to edit it live.";
+    let end = mono() + Duration::from_secs(20);
+    while !matches!(olga.status(), LiveStatus::Refused(_)) {
+        olga.pump(&mut s);
+        assert!(mono() < end, "the older editor was let in after the restart: {:?}", olga.status());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(matches!(olga.status(), LiveStatus::Refused(t) if t == told), "{:?}", olga.status());
 }
