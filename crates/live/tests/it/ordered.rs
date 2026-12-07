@@ -325,7 +325,7 @@ fn a_held_lock_shows_the_holders_name_and_gives_up_after_10s() {
     room.peers[0].live.set_clock(Box::new(move || *clock.lock().unwrap()));
     // Bob's window holds the structure lock and never lets it go (it never even polls).
     let mut bob = room.relay.connect("bob", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.settle();
     let before = room.finger(0);
     room.run(0, "home.insertRows", json!({"rows": "2:2"})).unwrap();
@@ -613,7 +613,7 @@ fn a_lease_lost_before_the_run_is_refused_taken_back_and_reaches_nobody() {
     // The request is granted at the relay when it is sent; Alice has not read the grant yet.
     room.relay.lapse("grid/struct");
     let mut bob = room.relay.connect("bob-raw", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     let ops_before = room.relay.seq();
     room.settle();
     // Alice ran under a token that is not the lock's any more: refused, rolled back.
@@ -819,8 +819,8 @@ fn the_schema_the_host_joins_with_is_gridcraft_one_plus_the_revision_and_the_bui
 fn a_peer_of_the_old_revision_names_another_schema() {
     let s = gridcraft_live::schema();
     let build = s.rsplit('_').next().unwrap();
-    assert_eq!(gridcraft_live::LIVE_REVISION, 2, "count up when a key changes meaning");
-    for old in [format!("gridcraft/1_{build}"), format!("gridcraft/1_r1_{build}")] {
+    assert_eq!(gridcraft_live::LIVE_REVISION, 3, "count up when a key changes meaning");
+    for old in [format!("gridcraft/1_{build}"), format!("gridcraft/1_r1_{build}"), format!("gridcraft/1_r2_{build}")] {
         assert_ne!(old, s);
         // Same family (the relay types the roots by it), so only the pin tells them apart.
         assert_eq!(old.split('_').next(), s.split('_').next());
@@ -834,7 +834,7 @@ fn a_take_back_leaves_no_command_behind_and_moves_the_reset_count() {
     room.run(0, "home.insertRows", json!({"rows": "3:3"})).unwrap();
     room.relay.lapse("grid/struct");
     let mut bob = room.relay.connect("bob-raw", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.settle();
     assert!(room.peers[0].live.resets() > resets, "the undo log can clear on this");
     assert!(room.peers[0].live.take_commands().is_empty(), "the refused run's command is not left to be undone");
@@ -902,7 +902,7 @@ fn a_long_wait_refreshes_the_lease_through_set_clock_and_a_lost_refresh_tells_th
     // The lease lapses and Bob takes the lock; Alice's next refresh is answered with a loss.
     room.relay.lapse("grid/struct");
     let mut bob = room.relay.connect("bob-raw", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     *now.lock().unwrap() = craft_live::testing::LEASE_MS as f64 * 1.3;
     for _ in 0..4 {
         room.pump(0);
@@ -921,7 +921,7 @@ fn a_take_back_while_an_undo_group_is_open_keeps_the_layout_the_engine_shows() {
     // The lock lapses before Alice's edit reaches the relay; Bob takes it.
     room.relay.lapse("grid/struct");
     let mut bob = room.relay.connect("bob-raw", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.pump(0); // reads the grant, runs the insert, submits (refused: the lock is Bob's)
     assert_eq!(room.peers[0].live.replica().unwrap().ops_len(), 1, "the insert ran locally");
     // A macro opens before the refusal is read; the take-back lands inside it.
@@ -989,7 +989,7 @@ fn a_lock_report_that_comes_before_the_refusal_is_not_told_as_kept() {
     // is reported lost, before the refusal is read.
     room.relay.lapse("grid/struct");
     let mut bob = room.relay.connect("bob-raw", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     // The refusal of her submit is held back; the lock report reaches her first.
     *room.peers[0].hold_errors.borrow_mut() = true;
     room.pump(0);

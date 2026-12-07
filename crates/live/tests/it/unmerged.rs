@@ -150,7 +150,7 @@ fn a_taken_back_run_is_offered_as_the_unmerged_copy() {
     room.run(0, "home.insertRows", json!({"rows": "3:3"})).unwrap();
     room.relay.lapse("grid/struct");
     let mut bob = room.relay.connect("bob-raw", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.settle();
     let copy = one_copy(&mut room);
     assert!(copy.taken_back, "a run taken back: offered, never saved unasked");
@@ -186,7 +186,18 @@ fn a_refused_edit_is_offered_as_the_unmerged_copy() {
     let mut room = Room::new(2);
     type_unconfirmed(&mut room, "refused");
     let local = *room.peers[0].locals.borrow().last().expect("a submit");
-    room.relay.inject(&mem(&room, 0), ServerMsg::Error { doc: ROOM.into(), detail: "read-only access".into(), local: Some(local), code: None });
+    room.relay.inject(
+        &mem(&room, 0),
+        ServerMsg::Error {
+            doc: ROOM.into(),
+            detail: "read-only access".into(),
+            local: Some(local),
+            code: None,
+            scope: None,
+            reason: None,
+            retry_ms: None,
+        },
+    );
     room.pump(0);
     room.pump(0);
     assert!(matches!(room.peers[0].live.status(), LiveStatus::Broken(_)), "{:?}", room.peers[0].live.status());

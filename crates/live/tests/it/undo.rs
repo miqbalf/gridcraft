@@ -270,7 +270,7 @@ fn undo_of_an_ordered_edit_waits_for_the_structure_lock() {
     let locks = *room.peers[0].locks.borrow();
     // Carol's window holds the structure lock.
     let mut carol = room.relay.connect("carol", "Carol", true);
-    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.settle();
     room.run(0, "edit.undo", json!({})).unwrap();
     room.settle();
@@ -322,7 +322,7 @@ fn a_second_undo_waits_for_a_pending_ordered_undo() {
     room.run(0, "home.deleteRows", json!({"rows": "9:9"})).unwrap();
     room.settle();
     let mut carol = room.relay.connect("carol", "Carol", true);
-    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.settle();
     // Two quick Ctrl+Z while the first (the delete's) waits for Carol's lock.
     room.run(0, "edit.undo", json!({})).unwrap();
@@ -470,7 +470,7 @@ fn an_ordered_undo_that_gave_up_can_be_asked_again() {
     room.settle();
     let inserted = room.finger(0);
     let mut carol = room.relay.connect("carol", "Carol", true);
-    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.settle();
     undo(&mut room, 0);
     *now.lock().unwrap() = 11_000.0;
@@ -496,7 +496,7 @@ fn ordered_undo_queued_then_reset() -> (Room, String, std::sync::Arc<std::sync::
     room.settle();
     let inserted = room.finger(0);
     let mut carol = room.relay.connect("carol", "Carol", true);
-    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    carol.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     room.settle();
     undo(&mut room, 0);
     assert!(room.peers[0].live.status_line().is_some_and(|l| l.contains("Carol")), "the undo waits for Carol");
@@ -575,7 +575,7 @@ fn an_ordered_undo_whose_lease_is_lost_is_taken_back_and_reaches_nobody() {
     // The undo's lock request is granted at the relay; Alice has not read the grant when it lapses.
     room.relay.lapse("grid/struct");
     let mut bob = room.relay.connect("bob-raw", "Bob", true);
-    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into() }).unwrap();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: "grid/struct".into(), kind: None, slow: false }).unwrap();
     let seq = room.relay.seq();
     room.settle();
     assert!(room.notices_of(0).iter().any(|n| n.contains("was not kept")), "{:?}", room.notices_of(0));
