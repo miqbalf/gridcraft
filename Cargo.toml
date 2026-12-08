@@ -31,9 +31,9 @@ gridcraft-live = { path = "crates/live" }
 libm = "0.2.16"
 # Live co-editing (collab-craft, miqbalf fork): departs from AGENTS.md rule 10 by owner decision
 # (as for WordCraft). All three come from one collab-craft revision.
-craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "205fb6d33806f75263a7ca07e42df011fb19901d", version = "=0.1.0" }
-craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "205fb6d33806f75263a7ca07e42df011fb19901d", version = "=0.1.0" }
-craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "205fb6d33806f75263a7ca07e42df011fb19901d", version = "=0.1.0" }
+craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "f1ab24e2a407509f4d88f96413c059416d7bfa4d", version = "=0.1.0" }
+craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "f1ab24e2a407509f4d88f96413c059416d7bfa4d", version = "=0.1.0" }
+craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "f1ab24e2a407509f4d88f96413c059416d7bfa4d", version = "=0.1.0" }
 # Every craft-libs crate (craft-update, craft-window and the file-format crates here, craft-ui in
 # ui-egui, craft-print in the app, craft-web-api and craft-web-host in the web app) comes from one
 # craft-libs revision.
