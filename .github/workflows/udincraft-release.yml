@@ -7,6 +7,12 @@
 # publish: true, on main only, also tags udincraft-v<version>-<YYYYMMDD> and creates the GitHub
 # Release with SHA256SUMS.txt.
 #
+# Nightly dry run (schedule, cron 56 1 * * * UTC on main): only the Linux and Windows builds run, to find
+# release-only breakage before release day. macOS (slots kept for real releases), the notes and
+# publish jobs are skipped, so nothing is published; inputs are empty on schedule, so the
+# workflow_dispatch defaults are repeated as `inputs.x || '<default>'`. Replaces the schedule of
+# release.yml, which upstream's reusable release (storytold git deps only) could not run here.
+#
 # macOS runs on the Intel runner (macos-15-intel): arm64 runners were never assigned to this
 # account's jobs (DL1). The app is still universal: the arm64 half is cross-compiled.
 name: udinCraft release
@@ -17,6 +23,8 @@ on:
   push:
     branches: [ci/fork-release]
     paths: [.github/workflows/udincraft-release.yml]
+  schedule:
+    - cron: "56 1 * * *"
   workflow_dispatch:
     inputs:
       publish:
@@ -47,8 +55,9 @@ env:
   # same full string (collab-craft steps/gd-relay: gridcraft is a strict family). LIVE_REVISION is
   # 3 since the steps lane G1 (extras root, ol/co line parts; 2 since G0). Release the desktop app
   # against a web build of revision 3 and put that build's id here. There is no default; known
-  # revision 1 ids are refused below. A push run has no inputs and skips every job.
-  GRIDCRAFT_LIVE_BUILD: ${{ inputs.live_build }}
+  # revision 1 ids are refused below. A push run has no inputs and skips every job. The nightly dry run (schedule) uses the
+  # placeholder id nightlydryrun: it only builds, nothing is published or released.
+  GRIDCRAFT_LIVE_BUILD: ${{ inputs.live_build || 'nightlydryrun' }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
@@ -151,7 +160,7 @@ jobs:
 
   linux:
     name: Linux x86_64
-    if: github.repository_owner == 'miqbalf' && github.event_name == 'workflow_dispatch'
+    if: github.repository_owner == 'miqbalf' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     # The oldest supported runner (glibc 2.35), so the binaries run on newer distros.
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -256,7 +265,7 @@ jobs:
 
   windows:
     name: Windows x86_64
-    if: github.repository_owner == 'miqbalf' && github.event_name == 'workflow_dispatch'
+    if: github.repository_owner == 'miqbalf' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
