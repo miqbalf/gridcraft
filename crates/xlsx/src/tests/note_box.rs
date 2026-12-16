@@ -95,6 +95,8 @@ fn a_new_note_gets_the_default_box() {
         visible: false,
         dates: vec![],
         note_box: None,
+        ids: vec![],
+        mentions: vec![],
     };
     wb.sheet_mut(0).unwrap().comments.insert(b2(), note);
     let vml = written_vml(&write_xlsx(&wb).unwrap());

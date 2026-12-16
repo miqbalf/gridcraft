@@ -26,6 +26,8 @@ fn note(author: &str, text: &str) -> Comment {
         visible: false,
         dates: vec![],
         note_box: None,
+        ids: vec![],
+        mentions: vec![],
     }
 }
 
