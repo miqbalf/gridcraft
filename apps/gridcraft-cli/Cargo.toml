@@ -33,4 +33,9 @@ quick-xml = { workspace = true }
 
 [dev-dependencies]
 gridcraft-live = { workspace = true, features = ["test-util"] }
+# The comment autosave test runs the shared worker loop against a fake Nextcloud; all three are
+# already in Cargo.lock through craft-live-worker.
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+sha2 = { workspace = true }
 craft-live = { workspace = true, features = ["test-util"] }

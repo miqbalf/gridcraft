@@ -2507,6 +2507,7 @@ dependencies = [
 name = "gridcraft-cli"
 version = "0.19.2"
 dependencies = [
+ "axum",
  "craft-collab",
  "craft-live",
  "craft-live-worker",
@@ -2519,6 +2520,8 @@ dependencies = [
  "log",
  "quick-xml 0.41.0",
  "serde_json",
+ "sha2 0.11.1",
+ "tokio",
  "zip",
 ]
 
