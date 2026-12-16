@@ -31,11 +31,12 @@ gridcraft-live = { path = "crates/live" }
 libm = "0.2.16"
 # Live co-editing (collab-craft, miqbalf fork): departs from AGENTS.md rule 10 by owner decision
 # (as for WordCraft). All three come from one collab-craft revision.
-# Pinned to miqbalf/collab-craft a3cf41b (f1ab24e plus: a dropped native hub still sends what it
-# was handed, so the live worker's closed `saved` marker reaches the room; LM1 2026-12-14).
-craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "a3cf41b3204d8da431fe4cc6011322764663b243", version = "=0.1.0" }
-craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "a3cf41b3204d8da431fe4cc6011322764663b243", version = "=0.1.0" }
-craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "a3cf41b3204d8da431fe4cc6011322764663b243", version = "=0.1.0" }
+# Pinned to miqbalf/collab-craft fefbcd0 (a3cf41b plus: the live worker saves a step that changes
+# only extras, such as a comment, without a manual save; 2026-12-16). a3cf41b: a dropped native hub
+# still sends what it was handed (LM1 2026-12-14).
+craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "fefbcd05e089f10ea46b30d3749ba4d2f2d0a306", version = "=0.1.0" }
+craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "fefbcd05e089f10ea46b30d3749ba4d2f2d0a306", version = "=0.1.0" }
+craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "fefbcd05e089f10ea46b30d3749ba4d2f2d0a306", version = "=0.1.0" }
 # Every craft-libs crate (craft-update, craft-window and the file-format crates here, craft-ui in
 # ui-egui, craft-print in the app, craft-web-api and craft-web-host in the web app) comes from one
 # craft-libs revision.
