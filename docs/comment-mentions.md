@@ -9,8 +9,9 @@ keeps who was mentioned with the comment and in the file. Contract: craft_office
 
 `Comment` (crates/model) has, per entry (0 = the thread, i + 1 = reply i):
 
-- `ids`: a GUID-shaped id, `{8-4-4-4-12}`. Only an entry that mentions someone needs one: it is
-  the `commentId` sent with the mention, and `c:<id>` is the anchor of the mail's link.
+- `ids`: a GUID-shaped id, `{8-4-4-4-12}`. An entry gets one when it first mentions someone: it
+  is the `commentId` sent with the mention, and `c:<id>` is the anchor of the mail's link. It is
+  kept after the mention is edited away, so links already mailed still resolve.
 - `mentions`: `{kind: "user" | "email", id, label}`. The text shows `@label`; the list says who
   was meant. A mention whose `@label` is no longer in the text is dropped when the entry is
   written (`mentions_in`).
@@ -45,6 +46,13 @@ Threaded comments with native mentions ([MS-XLSX] `CT_ThreadedComment` / `CT_Men
   the names.
 
 The native JSON workbook (`.json`) keeps `ids` and `mentions` with the rest of the model.
+
+## Live rooms
+
+The comments of a sheet travel whole in `sheet/<id>/comments`, so a peer that does not know
+`ids` and `mentions` would write them away. `LIVE_REVISION` is 4 since MN1: the room schema is
+`gridcraft/1_r4_<build>`, and web, live worker and desktop must ship together with a new
+`GRIDCRAFT_LIVE_BUILD` (not `g1steps3`, a revision 3 build).
 
 ## Host bridge (web, `?host=parent`)
 
