@@ -270,3 +270,14 @@ fn share_failures_for_self_or_invalid_say_nothing_and_new_reasons_are_named() {
     assert_eq!(told.not_told, vec![("Ann Lee".to_owned(), PASSWORD_REQUIRED_TEXT)]);
     assert_eq!(told.not_emailed, vec!["Bob".to_owned()]);
 }
+
+#[test]
+fn access_unknown_to_the_caller_shows_no_hint() {
+    let row = |access: Json| json!({"kind": "user", "id": "bob", "label": "Bob", "detail": "Nextcloud user", "access": access});
+    assert!(!person_from_json(&row(json!(false))).expect("row").access, "known: no access, so the hint shows");
+    assert!(person_from_json(&row(json!(true))).expect("row").access);
+    // The page says null when the caller may not share the file: nobody knows, so no "can't open" hint.
+    assert!(person_from_json(&row(Json::Null)).expect("row").access, "unknown: no hint");
+    let missing = json!({"kind": "user", "id": "bob", "label": "Bob"});
+    assert!(person_from_json(&missing).expect("row").access, "missing: no hint");
+}

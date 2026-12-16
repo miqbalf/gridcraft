@@ -42,7 +42,9 @@ pub struct Person {
     pub mention: Mention,
     /// The address, or "Nextcloud user".
     pub detail: String,
-    /// They can open this file now.
+    /// False only when the page knows they cannot open this file now (the "can't open" hint). The page
+    /// sends `null` to a caller who may not share the file: unknown reads as true, so no hint shows and the
+    /// server's `needShare` decides.
     pub access: bool,
 }
 
@@ -616,7 +618,7 @@ pub fn mentions_json(list: &[Mention]) -> Json {
 pub fn person_from_json(v: &Json) -> Option<Person> {
     let mention = Mention::from_json(v)?;
     let detail = v.get("detail").and_then(Json::as_str).unwrap_or_default().chars().take(200).collect();
-    Some(Person { mention, detail, access: v.get("access").and_then(Json::as_bool).unwrap_or(false) })
+    Some(Person { mention, detail, access: v.get("access").and_then(Json::as_bool).unwrap_or(true) })
 }
 
 #[cfg(test)]
