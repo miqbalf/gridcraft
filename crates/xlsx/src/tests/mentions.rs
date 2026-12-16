@@ -150,3 +150,38 @@ fn personal_information_removed_on_save_drops_who_was_mentioned() {
     let c = &back.sheets[0].comments[&at("B2")];
     assert!(c.text.contains("@Ann Lee") && c.mentions.is_empty());
 }
+
+#[test]
+fn an_entry_keeps_its_id_after_its_mention_is_edited_away() {
+    // A mail went out with c:<id>; the @label was then edited away. The link must still resolve.
+    let mut wb = book();
+    let c = Arc::make_mut(&mut wb.sheets[0]).comments.get_mut(&at("B2")).unwrap();
+    c.text = "please check".into();
+    c.set_entry_mentions(0, &[], String::new);
+    assert!(c.entry_mentions(0).is_empty() && c.entry_id(0) == Some(THREAD_ID));
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let (again, _) = read_xlsx(&write_xlsx(&back).unwrap()).unwrap();
+    assert_eq!(again.sheets[0].comments[&at("B2")].find_entry(THREAD_ID), Some(0), "the id survives saves without a mention");
+}
+
+#[test]
+fn a_book_whose_comments_never_had_ids_reads_back_as_it_was() {
+    // The file's own deterministic ids are not ours to keep: a model without ids stays without.
+    let mut wb = Workbook::new();
+    let s = Arc::make_mut(&mut wb.sheets[0]);
+    let c = Comment {
+        author: "A".into(),
+        text: "t".into(),
+        replies: vec![("B".into(), "r".into())],
+        threaded: true,
+        resolved: false,
+        visible: false,
+        dates: vec![],
+        note_box: None,
+        ids: vec![],
+        mentions: vec![],
+    };
+    s.comments.insert(at("A1"), c.clone());
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheets[0].comments[&at("A1")], c);
+}

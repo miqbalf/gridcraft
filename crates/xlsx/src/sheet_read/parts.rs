@@ -249,11 +249,23 @@ fn read_mentions(cx: &Ctx<'_>, t: &El, text: &str) -> Vec<Mention> {
     out
 }
 
-/// Gives entry `k` the mentions its text shows, and with them its file id (an entry without
-/// mentions keeps no id: the model has ids only where a mention needs one).
+/// Gives entry `k` its file id and the mentions its text shows. An id GridCraft minted (a
+/// mention's comment id, which a sent mail links to) is kept even when the mention is gone, so
+/// the link still resolves; the placeholder ids a save writes for entries that had none
+/// ([`is_placeholder_id`]) are not, so a comment without ids reads back as it was.
 fn keep_mentions(c: &mut Comment, k: usize, own: String, mentions: &[Mention]) {
-    if mentions.is_empty() || own.is_empty() || gridcraft_model::mentions_in(c.entry_text(k).unwrap_or_default(), mentions).is_empty() {
+    if own.is_empty() {
         return;
     }
-    c.set_entry_mentions(k, mentions, || own);
+    let named = !gridcraft_model::mentions_in(c.entry_text(k).unwrap_or_default(), mentions).is_empty();
+    if named || !is_placeholder_id(&own) {
+        c.set_entry_mentions(k, mentions, || own);
+    }
+}
+
+/// The ids a save writes for threaded entries without one of their own
+/// (`sheet_write::parts::thread_ids`: `{SSSSSSSS-0000-4000-8001-NNNNNNNNNNNN}`). Ids other apps
+/// write are kept like ours: they are the entries' own.
+fn is_placeholder_id(id: &str) -> bool {
+    id.get(9..25).is_some_and(|mid| mid.eq_ignore_ascii_case("-0000-4000-8001-"))
 }
