@@ -398,7 +398,8 @@ fn write_sheet_notes_frag(
             let ids = thread_ids(sheet, si);
             out.part(&format!("xl/comments{n}.xml"), Some(CT_COMMENTS), comments_xml(sheet, &ids).into_bytes());
             if !ids.is_empty() {
-                let x = threaded_xml(sheet, &ids, &mut out.persons);
+                let private = out.private;
+                let x = threaded_xml(sheet, &ids, &mut out.persons, private);
                 out.part(&format!("xl/threadedComments/threadedComment{n}.xml"), Some(CT_THREADED_COMMENTS), x.into_bytes());
                 rels.add_uri(REL_THREADED_COMMENT, &format!("../threadedComments/threadedComment{n}.xml"));
             }

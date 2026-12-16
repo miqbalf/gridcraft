@@ -26,8 +26,9 @@ pub struct Ctx<'a> {
     pub palette: Vec<u32>,
     pub date_system: DateSystem,
     pub styles: StyleTable,
-    /// Threaded-comment person id → display name.
-    pub persons: std::collections::HashMap<String, String>,
+    /// Threaded-comment person id → display name and user id (`nc:<uid>`, `mailto:<address>`
+    /// for the people GridCraft mentions).
+    pub persons: std::collections::HashMap<String, (String, String)>,
     pub next_id: u32,
     /// Custom number formats from the styles part, by id.
     pub num_fmts: std::collections::HashMap<u32, String>,
@@ -350,7 +351,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
     {
         for p in x.kids("person") {
             if let (Some(id), Some(n)) = (p.attr("id"), p.attr("displayName")) {
-                cx.persons.insert(id.to_string(), n.to_string());
+                cx.persons.insert(id.to_string(), (n.to_string(), p.attr("userId").unwrap_or_default().to_string()));
             }
         }
     }
