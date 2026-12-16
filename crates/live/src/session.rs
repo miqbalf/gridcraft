@@ -43,7 +43,9 @@ pub type Peer = craft_live::Peer<GridPos>;
 ///   notes in `meta` (`rw/<uid>`, `clash/<uid>`, [`crate::clash`]).
 /// - 3: exclusive steps: the `extras` root (tabs, sheet parts, workbook settings,
 ///   [`crate::extras`]) and the line parts `ol`, `co` (outline level, collapsed).
-pub const LIVE_REVISION: u32 = 3;
+/// - 4: comment entries carry `ids` and `mentions` in `sheet/<id>/comments` (MN1); a revision 3
+///   peer would write the value back without them.
+pub const LIVE_REVISION: u32 = 4;
 
 /// The relay's schema string for this build: `gridcraft/1_r<revision>_<build>` (Ruling R1).
 /// `gridcraft/1` is the family the relay types the roots by; `<revision>` is [`LIVE_REVISION`];

@@ -819,8 +819,12 @@ fn the_schema_the_host_joins_with_is_gridcraft_one_plus_the_revision_and_the_bui
 fn a_peer_of_the_old_revision_names_another_schema() {
     let s = gridcraft_live::schema();
     let build = s.rsplit('_').next().unwrap();
-    assert_eq!(gridcraft_live::LIVE_REVISION, 3, "count up when a key changes meaning");
-    for old in [format!("gridcraft/1_{build}"), format!("gridcraft/1_r1_{build}"), format!("gridcraft/1_r2_{build}")] {
+    // 4: comment entries carry ids and mentions in `sheet/<id>/comments` (MN1); a revision 3 peer
+    // would write that value back without them.
+    assert_eq!(gridcraft_live::LIVE_REVISION, 4, "count up when a key changes meaning");
+    for old in
+        [format!("gridcraft/1_{build}"), format!("gridcraft/1_r1_{build}"), format!("gridcraft/1_r2_{build}"), format!("gridcraft/1_r3_{build}")]
+    {
         assert_ne!(old, s);
         // Same family (the relay types the roots by it), so only the pin tells them apart.
         assert_eq!(old.split('_').next(), s.split('_').next());
