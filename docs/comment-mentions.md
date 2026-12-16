@@ -65,6 +65,11 @@ mention**. Answers: `mention-search-result`, `mention-send-result` (`needShare` 
 "<name> can't open this file" prompt in the Comments pane), `mention-share-result`, and the
 `-failed` forms. Request ids are `s-<n>` (searches) and `m-<n>`.
 
+Every code the page answers becomes a plain sentence naming the person by label, never a raw code
+or the uid or address (`crates/ui-egui/src/mentions.rs`: `error_text`, `skip_text`, `share_text`).
+A `mail_failed` for a user who is also in `sent` was notified: the window says the email could not
+be sent, not that the mention failed. `self`, `invalid` and `already_sent` are not told.
+
 ## Not done here
 
 - Notes (the legacy kind) take no mentions; only threaded comments do.

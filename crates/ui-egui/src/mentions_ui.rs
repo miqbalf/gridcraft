@@ -7,8 +7,8 @@ use gridcraft_engine::model::Mention;
 use serde_json::{Value as Json, json};
 
 use crate::mentions::{
-    MentionIn, MentionOut, NOT_TOLD_TEXT, PickKey, SEND_FAILED_TEXT, SHARE_FAILED_TEXT, SharePrompt, anchor_entry, error_text, find_entry,
-    new_mentions,
+    MentionIn, MentionOut, NOT_EMAILED_TEXT, NOT_TOLD_TEXT, PickKey, SEND_FAILED_TEXT, SHARE_FAILED_TEXT, SharePrompt, Told, anchor_entry,
+    error_text, find_entry, new_mentions,
 };
 use crate::{Notice, NoticeKind, SheetApp};
 
@@ -20,6 +20,14 @@ pub const CANCEL: &str = "Cancel";
 pub const NO_ACCESS_YET: &str = "can't open this file yet";
 /// How long a `focusComment` waits for its comment (a live room joins first), in seconds.
 const FOCUS_WAIT_SECS: f64 = 60.0;
+
+/// The sentences for an answer: each person not reached (`template` names them and says why),
+/// and each person notified without the email.
+fn told_notices(lang: crate::i18n::Language, told: &Told, template: &str) -> Vec<String> {
+    let mut out: Vec<String> = told.not_told.iter().map(|(name, why)| lang.tr_fill(template, &[("name", name), ("error", lang.tr(why))])).collect();
+    out.extend(told.not_emailed.iter().map(|name| lang.tr_fill(NOT_EMAILED_TEXT, &[("name", name)])));
+    out
+}
 
 fn now() -> f64 {
     crate::now_ms() / 1000.0
@@ -82,17 +90,14 @@ impl SheetApp {
                 }
                 MentionIn::SearchResult { id, people } => m.picker.answer(&id, people),
                 MentionIn::SearchFailed { id } => m.picker.answer(&id, Vec::new()),
-                MentionIn::SendResult { id, need_share, skipped } => {
-                    let answer = m.answer_send(&id, need_share, skipped);
-                    show_pane |= answer.prompt;
-                    for (name, why) in answer.not_told {
-                        notices.push(lang.tr_fill(NOT_TOLD_TEXT, &[("name", &name), ("error", lang.tr(why))]));
-                    }
+                MentionIn::SendResult { id, sent, need_share, skipped } => {
+                    let told = m.answer_send(&id, &sent, need_share, skipped);
+                    show_pane |= told.prompt;
+                    notices.extend(told_notices(lang, &told, NOT_TOLD_TEXT));
                 }
-                MentionIn::ShareResult { id, failed } => {
-                    for (name, why) in m.answer_share(&id, failed) {
-                        notices.push(lang.tr_fill(SHARE_FAILED_TEXT, &[("name", &name), ("error", lang.tr(why))]));
-                    }
+                MentionIn::ShareResult { id, sent, failed } => {
+                    let told = m.answer_share(&id, &sent, failed);
+                    notices.extend(told_notices(lang, &told, SHARE_FAILED_TEXT));
                 }
                 // Not retried: the person is told plainly that nobody was reached.
                 MentionIn::SendFailed { id, error } | MentionIn::ShareFailed { id, error } => {

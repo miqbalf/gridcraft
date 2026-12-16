@@ -82,8 +82,11 @@ pub enum MentionIn {
     SearchFailed {
         id: String,
     },
+    /// `sent`: the ids told (a user here can also be in `skipped` with `mail_failed`: notified,
+    /// not emailed).
     SendResult {
         id: String,
+        sent: Vec<String>,
         need_share: Vec<Mention>,
         skipped: Vec<(String, String)>,
     },
@@ -93,6 +96,7 @@ pub enum MentionIn {
     },
     ShareResult {
         id: String,
+        sent: Vec<String>,
         failed: Vec<(String, String)>,
     },
     ShareFailed {
@@ -461,26 +465,28 @@ impl Mentions {
     }
 
     /// The page answered a send: people who cannot open the file become a prompt, and those it
-    /// could not reach are named by their label with why ([`skip_text`]).
-    pub fn answer_send(&mut self, id: &str, need_share: Vec<Mention>, skipped: Vec<(String, String)>) -> SendAnswer {
-        let Some(asked) = self.asked.remove(id) else { return SendAnswer::default() };
-        let not_told = named(&asked.mentions, skipped.iter().filter_map(|(who, why)| Some((who, skip_text(why)?))));
+    /// could not reach are named by their label with why ([`skip_text`]). A person in `sent`
+    /// whose email failed was notified: only the email is missing ([`Told::not_emailed`]).
+    pub fn answer_send(&mut self, id: &str, sent: &[String], need_share: Vec<Mention>, skipped: Vec<(String, String)>) -> Told {
+        let Some(asked) = self.asked.remove(id) else { return Told::default() };
+        let mut told = told(&asked.mentions, sent, &skipped, skip_text);
         let people: Vec<Mention> = need_share
             .into_iter()
             .filter_map(Mention::checked)
             .map(|m| asked.mentions.iter().find(|a| a.key() == m.key()).cloned().unwrap_or(m))
             .collect();
-        let prompt = !people.is_empty();
-        if prompt {
+        told.prompt = !people.is_empty();
+        if told.prompt {
             self.prompts.push(SharePrompt { comment_id: asked.comment_id, people, excerpt: asked.excerpt });
         }
-        SendAnswer { prompt, not_told }
+        told
     }
 
-    /// The page answered a share: the people it could not share with, by label, with why.
-    pub fn answer_share(&mut self, id: &str, failed: Vec<(String, String)>) -> Vec<(String, &'static str)> {
-        let Some(asked) = self.asked.remove(id) else { return Vec::new() };
-        named(&asked.mentions, failed.iter().map(|(who, why)| (who, error_text(why))))
+    /// The page answered a share: the people it could not share with or tell, by label, with
+    /// why ([`share_text`]).
+    pub fn answer_share(&mut self, id: &str, sent: &[String], failed: Vec<(String, String)>) -> Told {
+        let Some(asked) = self.asked.remove(id) else { return Told::default() };
+        told(&asked.mentions, sent, &failed, share_text)
     }
 
     /// The page failed a request: forget it. Whether it was ours.
@@ -505,19 +511,31 @@ struct Asked {
     mentions: Vec<Mention>,
 }
 
-/// What a send's answer asks the window to show.
+/// What a send's or share's answer asks the window to show.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct SendAnswer {
+pub struct Told {
     /// A "can't open this file" prompt was added.
     pub prompt: bool,
     /// People not reached: (label, why).
     pub not_told: Vec<(String, &'static str)>,
+    /// People notified whose email could not be sent: labels.
+    pub not_emailed: Vec<String>,
 }
 
-/// (label, text) for each (person id, text), the label from the request's mentions; a person
-/// the request did not name is left out (the page's id is not shown).
-fn named<'a>(mentions: &[Mention], list: impl Iterator<Item = (&'a String, &'static str)>) -> Vec<(String, &'static str)> {
-    list.filter_map(|(who, text)| mentions.iter().find(|m| m.id == *who).map(|m| (m.label.clone(), text))).collect()
+/// The labels of the people an answer's reasons name: a `mail_failed` for someone in `sent` is
+/// "notified, not emailed"; any other reason `text` gives a sentence for is "not told". A person
+/// the request did not name is left out (the page's id is never shown).
+fn told(mentions: &[Mention], sent: &[String], reasons: &[(String, String)], text: fn(&str) -> Option<&'static str>) -> Told {
+    let mut out = Told::default();
+    for (who, why) in reasons {
+        let Some(m) = mentions.iter().find(|m| m.id == *who) else { continue };
+        if why == "mail_failed" && sent.contains(who) {
+            out.not_emailed.push(m.label.clone());
+        } else if let Some(t) = text(why) {
+            out.not_told.push((m.label.clone(), t));
+        }
+    }
+    out
 }
 
 /// Told when the page could not send or share at all: `{error}` is [`error_text`].
@@ -537,6 +555,11 @@ pub const MAIL_SHARE_OFF_TEXT: &str = "sharing by email is turned off on this se
 pub const SHARE_FAILED_REASON_TEXT: &str = "the file could not be shared";
 pub const NOTIFY_FAILED_TEXT: &str = "the notification could not be delivered";
 pub const MAIL_FAILED_TEXT: &str = "the email could not be sent";
+pub const SESSION_EXPIRED_TEXT: &str = "your session has expired, reload the page and try again";
+pub const PASSWORD_REQUIRED_TEXT: &str = "this server needs a password for sharing by email";
+pub const RATE_LIMITED_TEXT: &str = "they have already been told about this file many times today";
+/// Told for each person notified whose email could not be sent.
+pub const NOT_EMAILED_TEXT: &str = "{name} was notified, but the email could not be sent.";
 
 /// The sentence for a page's error code; a code this build does not know reads as unreachable
 /// (it is never shown raw).
@@ -548,6 +571,9 @@ pub fn error_text(code: &str) -> &'static str {
         "forbidden" => FORBIDDEN_TEXT,
         "not_found" => NOT_FOUND_TEXT,
         "busy" => BUSY_TEXT,
+        "session_expired" => SESSION_EXPIRED_TEXT,
+        "password_required" => PASSWORD_REQUIRED_TEXT,
+        "rate_limited" => RATE_LIMITED_TEXT,
         "no_share_permission" => NO_SHARE_PERMISSION_TEXT,
         "mail_share_off" => MAIL_SHARE_OFF_TEXT,
         "share_failed" => SHARE_FAILED_REASON_TEXT,
@@ -555,14 +581,27 @@ pub fn error_text(code: &str) -> &'static str {
     }
 }
 
-/// Why one person was skipped, when it is worth telling: the notification or the email did not
-/// go out. `self`, `unknown`, `invalid` and `already_sent` are not told.
+/// Why one person was skipped by a send, when it is worth telling: the notification or the email
+/// did not go out, or they were told too often today. `self`, `invalid` and `already_sent` (and
+/// any code this build does not know) are not told.
 #[must_use]
 pub fn skip_text(reason: &str) -> Option<&'static str> {
     match reason {
         "notify_failed" => Some(NOTIFY_FAILED_TEXT),
         "mail_failed" => Some(MAIL_FAILED_TEXT),
+        "rate_limited" => Some(RATE_LIMITED_TEXT),
         _ => None,
+    }
+}
+
+/// Why a share failed for one person: `self` and `invalid` are not told, the send's reasons read
+/// as for a send, any other code as [`error_text`].
+#[must_use]
+pub fn share_text(reason: &str) -> Option<&'static str> {
+    match reason {
+        "self" | "invalid" => None,
+        "notify_failed" | "mail_failed" | "rate_limited" => skip_text(reason),
+        other => Some(error_text(other)),
     }
 }
 

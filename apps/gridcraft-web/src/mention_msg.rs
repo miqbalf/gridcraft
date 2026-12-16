@@ -51,11 +51,12 @@ pub fn parse(json: &str) -> Option<MentionIn> {
         "mention-search-failed" => Some(MentionIn::SearchFailed { id: id(&v)? }),
         "mention-send-result" => Some(MentionIn::SendResult {
             id: id(&v)?,
+            sent: ids(&v, "sent"),
             need_share: list(&v, "needShare").iter().filter_map(Mention::from_json).collect(),
             skipped: reasons(&v, "skipped"),
         }),
         "mention-send-failed" => Some(MentionIn::SendFailed { id: id(&v)?, error: error(&v) }),
-        "mention-share-result" => Some(MentionIn::ShareResult { id: id(&v)?, failed: reasons(&v, "failed") }),
+        "mention-share-result" => Some(MentionIn::ShareResult { id: id(&v)?, sent: ids(&v, "sent"), failed: reasons(&v, "failed") }),
         "mention-share-failed" => Some(MentionIn::ShareFailed { id: id(&v)?, error: error(&v) }),
         _ => None,
     }
@@ -98,6 +99,11 @@ fn short(s: &str) -> String {
 
 fn error(v: &Json) -> String {
     v.get("error").and_then(Json::as_str).map_or_else(|| "unavailable".to_owned(), short)
+}
+
+/// A list of person ids (`sent`): strings only, each short.
+fn ids(v: &Json, key: &str) -> Vec<String> {
+    list(v, key).iter().filter_map(Json::as_str).map(short).collect()
 }
 
 /// `[{id, reason}]` as (who, why).

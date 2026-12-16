@@ -38,18 +38,19 @@ fn search_results_keep_good_rows_only_and_at_most_eight() {
 #[test]
 fn send_and_share_answers_are_read() {
     let need = json!({"kind": "email", "id": "Guest@Example.org", "label": "guest@example.org"});
-    let Some(MentionIn::SendResult { need_share, skipped, .. }) = msg(json!({
+    let Some(MentionIn::SendResult { sent, need_share, skipped, .. }) = msg(json!({
         "type": "gridcraft:mention-send-result", "id": "m-1", "sent": ["ann"], "needShare": [need],
         "skipped": [{"id": "bob", "reason": "mail_failed"}]
     })) else {
         panic!("a send result")
     };
+    assert_eq!(sent, vec!["ann".to_owned()], "who got the notification, for a mail_failed that is no failed mention");
     assert_eq!(need_share[0].id, "guest@example.org");
     assert_eq!(skipped, vec![("bob".to_owned(), "mail_failed".to_owned())]);
     let share = msg(
         json!({"type": "gridcraft:mention-share-result", "id": "m-2", "shared": [], "sent": [], "failed": [{"id": "x@y.org", "reason": "mail_share_off"}]}),
     );
-    assert_eq!(share, Some(MentionIn::ShareResult { id: "m-2".into(), failed: vec![("x@y.org".into(), "mail_share_off".into())] }));
+    assert_eq!(share, Some(MentionIn::ShareResult { id: "m-2".into(), sent: vec![], failed: vec![("x@y.org".into(), "mail_share_off".into())] }));
     assert!(matches!(msg(json!({"type": "gridcraft:mention-send-failed", "id": "m-3"})), Some(MentionIn::SendFailed { .. })));
 }
 

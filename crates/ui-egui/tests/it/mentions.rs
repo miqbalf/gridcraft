@@ -143,7 +143,7 @@ fn a_solo_comment_sends_its_mention_once_and_need_share_asks_before_sharing() {
     assert_eq!(sends.len(), 1);
     let send = &sends[0];
     assert_eq!(send.anchor, format!("c:{}", send.comment_id));
-    inbox.lock().unwrap().push(MentionIn::SendResult { id: send.id.clone(), need_share: vec![bob().mention], skipped: vec![] });
+    inbox.lock().unwrap().push(MentionIn::SendResult { id: send.id.clone(), sent: vec![], need_share: vec![bob().mention], skipped: vec![] });
     h.run_steps(3);
     assert!(h.state().session.comments_pane, "the prompt shows in the Comments pane");
     h.get_by_label("Bob can't open this file.");

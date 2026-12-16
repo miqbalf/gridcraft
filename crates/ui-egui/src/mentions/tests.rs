@@ -155,9 +155,9 @@ fn need_share_becomes_a_prompt_and_share_carries_the_comment() {
     let MentionOut::Send(req) = &sends[0] else { panic!("a send") };
     assert_eq!(req.anchor, anchor(ENTRY));
     assert_eq!(anchor_entry(&req.anchor), Some(ENTRY));
-    assert!(m.answer_send(&req.id, vec![bob().mention], vec![]).prompt);
+    assert!(m.answer_send(&req.id, &[], vec![bob().mention], vec![]).prompt);
     assert_eq!(m.prompts.len(), 1);
-    assert!(!m.answer_send(&req.id, vec![bob().mention], vec![]).prompt, "an answer counts once");
+    assert!(!m.answer_send(&req.id, &[], vec![bob().mention], vec![]).prompt, "an answer counts once");
     let prompt = m.prompts.remove(0);
     let MentionOut::Share(share) = m.share(&prompt) else { panic!("a share") };
     assert_eq!((share.comment_id.as_str(), share.mentions.clone()), (ENTRY, vec![bob().mention]));
@@ -207,15 +207,15 @@ fn people_not_told_are_named_by_their_label_not_their_id() {
     let mut m = Mentions::default();
     let sends = m.sends(vec![Due { entry: ENTRY.into(), mentions: vec![ann().mention, bob().mention], text: "@Ann Lee @Bob".into() }]);
     let MentionOut::Send(req) = &sends[0] else { panic!("a send") };
-    let told = m.answer_send(&req.id, vec![], vec![("ann".into(), "mail_failed".into()), ("bob".into(), "already_sent".into())]);
+    let told = m.answer_send(&req.id, &[], vec![], vec![("ann".into(), "mail_failed".into()), ("bob".into(), "already_sent".into())]);
     assert_eq!(told.not_told, vec![("Ann Lee".to_owned(), MAIL_FAILED_TEXT)]);
     assert!(!told.prompt);
     let MentionOut::Share(share) = m.share(&SharePrompt { comment_id: ENTRY.into(), people: vec![bob().mention], excerpt: String::new() }) else {
         panic!("a share")
     };
-    let failed = m.answer_share(&share.id, vec![("bob".into(), "mail_share_off".into())]);
-    assert_eq!(failed, vec![("Bob".to_owned(), MAIL_SHARE_OFF_TEXT)]);
-    assert!(m.answer_share(&share.id, vec![("bob".into(), "share_failed".into())]).is_empty(), "an answer counts once");
+    let failed = m.answer_share(&share.id, &[], vec![("bob".into(), "mail_share_off".into())]);
+    assert_eq!(failed.not_told, vec![("Bob".to_owned(), MAIL_SHARE_OFF_TEXT)]);
+    assert!(m.answer_share(&share.id, &[], vec![("bob".into(), "share_failed".into())]).not_told.is_empty(), "an answer counts once");
 }
 
 #[test]
@@ -227,4 +227,46 @@ fn the_same_focus_comment_again_is_not_acted_on() {
     assert!(m.focus.is_none());
     assert!(!m.host_focus(None, 3.0));
     assert!(m.host_focus(Some("c:B".into()), 4.0), "another comment is shown");
+}
+
+#[test]
+fn the_codes_added_by_the_server_review_read_as_sentences() {
+    assert_eq!(error_text("session_expired"), SESSION_EXPIRED_TEXT);
+    assert_eq!(error_text("password_required"), PASSWORD_REQUIRED_TEXT);
+    assert_eq!(error_text("rate_limited"), RATE_LIMITED_TEXT);
+    assert_eq!(skip_text("rate_limited"), Some(RATE_LIMITED_TEXT), "a person told too often today is named");
+    assert_eq!(skip_text("unknown"), None, "the server no longer sends it; were it to, it says nothing");
+    for text in [SESSION_EXPIRED_TEXT, PASSWORD_REQUIRED_TEXT, RATE_LIMITED_TEXT, NOT_EMAILED_TEXT] {
+        assert!(!text.contains('_'), "no raw code in {text}");
+    }
+}
+
+#[test]
+fn a_user_notified_without_the_email_is_not_a_failed_mention() {
+    let mut m = Mentions::default();
+    let mail = Mention::new(MentionKind::Email, "guest@example.org", "Guest").unwrap();
+    let sends = m.sends(vec![Due { entry: ENTRY.into(), mentions: vec![ann().mention, mail.clone()], text: "@Ann Lee @Guest".into() }]);
+    let MentionOut::Send(req) = &sends[0] else { panic!("a send") };
+    let told = m.answer_send(
+        &req.id,
+        &["ann".to_owned()],
+        vec![],
+        vec![("ann".into(), "mail_failed".into()), ("guest@example.org".into(), "mail_failed".into())],
+    );
+    assert_eq!(told.not_emailed, vec!["Ann Lee".to_owned()], "Ann got the notification: only the email is missing");
+    assert_eq!(told.not_told, vec![("Guest".to_owned(), MAIL_FAILED_TEXT)], "the address was not reached at all");
+}
+
+#[test]
+fn share_failures_for_self_or_invalid_say_nothing_and_new_reasons_are_named() {
+    let mut m = Mentions::default();
+    let prompt = SharePrompt { comment_id: ENTRY.into(), people: vec![ann().mention, bob().mention], excerpt: String::new() };
+    let MentionOut::Share(share) = m.share(&prompt) else { panic!("a share") };
+    let told = m.answer_share(
+        &share.id,
+        &["bob".to_owned()],
+        vec![("ann".into(), "password_required".into()), ("bob".into(), "mail_failed".into()), ("ann".into(), "self".into())],
+    );
+    assert_eq!(told.not_told, vec![("Ann Lee".to_owned(), PASSWORD_REQUIRED_TEXT)]);
+    assert_eq!(told.not_emailed, vec!["Bob".to_owned()]);
 }
