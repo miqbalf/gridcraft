@@ -579,13 +579,31 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                             .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| if v.is_null() { String::new() } else { v.to_string() }))
                             .unwrap_or_default();
                         let multiline = key == "text";
-                        let r = if multiline {
+                        let typed = s.clone();
+                        let r = if multiline && d.name == "comment" {
+                            // A threaded comment: `@` offers people when the page has mentions.
+                            let mut chosen: Vec<gridcraft_engine::model::Mention> = d
+                                .values
+                                .get("mentions")
+                                .and_then(Json::as_array)
+                                .map(|l| l.iter().filter_map(gridcraft_engine::model::Mention::from_json).collect())
+                                .unwrap_or_default();
+                            let count = chosen.len();
+                            let r = crate::mentions_ui::mention_text(app, ui, "dialog.comment", &mut s, &mut chosen, true, |t| {
+                                t.desired_rows(4).desired_width(320.0)
+                            })
+                            .labelled_by(label.id);
+                            if chosen.len() != count {
+                                d.values.insert("mentions".into(), crate::mentions::mentions_json(&chosen));
+                            }
+                            r
+                        } else if multiline {
                             ui.add(egui::TextEdit::multiline(&mut s).desired_rows(4).desired_width(320.0)).labelled_by(label.id)
                         } else {
                             ui.add(egui::TextEdit::singleline(&mut s).desired_width(320.0)).labelled_by(label.id)
                         };
                         take_first_focus(d, &r);
-                        if r.changed() {
+                        if r.changed() || s != typed {
                             d.values.insert(key.into(), json!(s));
                         }
                         if let Some(pick) = d.pick.as_mut().filter(|pick| pick.key == key) {

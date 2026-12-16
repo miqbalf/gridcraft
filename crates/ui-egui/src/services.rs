@@ -90,6 +90,9 @@ pub struct Services {
     /// Web: files the hosting page sent (name, bytes), opened on the next frame like
     /// [`Services::inbox`]; the workbook such an open produces becomes [`Services::host_doc`].
     pub host_inbox: Option<Inbox>,
+    /// Web host: comment mentions (MN1). The hosting page searches people, notifies them and
+    /// shares the file ([`crate::mentions`]); `None` (desktop, unhosted web) has no `@` picker.
+    pub mentions: Option<crate::mentions::MentionHost>,
     /// Desktop: where Share goes for a workbook saved at a path (`craft_share::desktop_route`:
     /// Nextcloud sharing in the browser for a file in a folder the Nextcloud client syncs).
     pub share_route: Option<ShareRoute>,

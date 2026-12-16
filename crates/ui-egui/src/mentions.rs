@@ -1,0 +1,492 @@
+//! Comment @mentions (MN1): the `@` picker in the comment editors, the mentions sent to the
+//! hosting page once their comment is committed, and the "can't open this file" prompt.
+//!
+//! The page (craft_office) answers the bridge: [`MentionOut`] goes to it, [`MentionIn`] comes
+//! back ([`MentionHost`]). Without a host, or until the host says `mentions: true`, there is no
+//! picker and nothing is sent: an `@` is plain text.
+//!
+//! - Picker ([`Picker`]): typing `@` and up to 64 characters in a comment editor asks the page
+//!   for people (`mention-search`, debounced); Up and Down move through the rows, Enter or Tab
+//!   or a click takes one, Escape closes it. Taking one writes `@label ` in the text and keeps
+//!   who it is beside the text (the comment's mention list), so editing the label later does not
+//!   change who was meant.
+//! - Sending ([`Outbox`]): each new mention goes to the page once per (comment id, person), after
+//!   the comment is committed: at once on a window of its own, and in a live room only once the
+//!   room has confirmed the step that wrote it.
+//! - The page answers `needShare` for people who cannot open the file yet: the Comments pane
+//!   asks "<name> can't open this file" with **Share and mention** (which shares, then sends) or
+//!   Cancel (the comment stays, nobody is told).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use gridcraft_engine::model::{Comment, Mention, MentionKind, Workbook};
+use serde_json::Value as Json;
+
+/// Longest query sent, in characters (the contract's 0..64).
+pub const MAX_QUERY_CHARS: usize = 64;
+/// Most rows a search shows.
+pub const MAX_ROWS: usize = 8;
+/// How long typing pauses before the page is asked, in seconds.
+pub const DEBOUNCE_SECS: f64 = 0.25;
+/// Most mentions one `mention-send` carries (the page's limit); more go in further calls.
+pub const MAX_PER_SEND: usize = 10;
+/// The longest excerpt sent, in characters.
+pub const EXCERPT_CHARS: usize = 300;
+/// How long a committed comment's mentions wait for the room before they are given up, seconds.
+pub const WAIT_SECS: f64 = 120.0;
+
+/// A row of the picker: who, what to show under the name, and whether they can open the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Person {
+    pub mention: Mention,
+    /// The address, or "Nextcloud user".
+    pub detail: String,
+    /// They can open this file now.
+    pub access: bool,
+}
+
+/// What the app asks of the page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MentionOut {
+    /// `gridcraft:mention-search {id, q}`.
+    Search { id: String, q: String },
+    /// `gridcraft:mention-send {id, commentId, mentions, excerpt, anchor}`.
+    Send(Request),
+    /// `gridcraft:mention-share {id, commentId, mentions, excerpt, anchor}`.
+    Share(Request),
+}
+
+/// The body of a send or a share.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub id: String,
+    pub comment_id: String,
+    pub mentions: Vec<Mention>,
+    pub excerpt: String,
+    pub anchor: String,
+}
+
+/// What the page answers (or tells unasked).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MentionIn {
+    /// The `gridcraft:host` fields this feature reads: `mentions`, `focusComment`.
+    Host {
+        mentions: bool,
+        focus_comment: Option<String>,
+    },
+    SearchResult {
+        id: String,
+        people: Vec<Person>,
+    },
+    SearchFailed {
+        id: String,
+    },
+    SendResult {
+        id: String,
+        need_share: Vec<Mention>,
+        skipped: Vec<(String, String)>,
+    },
+    SendFailed {
+        id: String,
+        error: String,
+    },
+    ShareResult {
+        id: String,
+        failed: Vec<(String, String)>,
+    },
+    ShareFailed {
+        id: String,
+        error: String,
+    },
+}
+
+/// The page's answers, waiting for the next frame.
+pub type MentionInbox = Arc<Mutex<Vec<MentionIn>>>;
+type Post = Box<dyn Fn(&MentionOut) -> Result<(), String>>;
+
+/// The hosting page's side of mentions (web, `?host=parent`).
+pub struct MentionHost {
+    pub post: Post,
+    pub inbox: MentionInbox,
+}
+
+/// The anchor of a comment entry, for the page's deep link (`focusComment`).
+#[must_use]
+pub fn anchor(comment_id: &str) -> String {
+    format!("c:{comment_id}")
+}
+
+/// The comment entry an anchor names, when it is one of ours.
+#[must_use]
+pub fn anchor_entry(anchor: &str) -> Option<&str> {
+    anchor.strip_prefix("c:").filter(|id| gridcraft_engine::model::is_entry_id(id))
+}
+
+/// Where an entry is: (sheet index, cell, entry index).
+#[must_use]
+pub fn find_entry(wb: &Workbook, id: &str) -> Option<(usize, gridcraft_engine::core::CellRef, usize)> {
+    wb.sheets.iter().enumerate().find_map(|(si, s)| s.comments.iter().find_map(|(cell, c)| c.find_entry(id).map(|k| (si, *cell, k))))
+}
+
+/// The excerpt sent with a mention: the text, cut at a word to [`EXCERPT_CHARS`], with "…".
+#[must_use]
+pub fn excerpt(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= EXCERPT_CHARS {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(EXCERPT_CHARS).collect();
+    let at_word = cut.rfind(char::is_whitespace).filter(|i| *i > EXCERPT_CHARS / 2).map_or(cut.as_str(), |i| &cut[..i]);
+    format!("{}…", at_word.trim_end())
+}
+
+// ---------------------------------------------------------------- the picker
+
+/// The `@` being typed: the character index of the `@` and the text after it up to the caret.
+/// Only an `@` at the start or after a space or an opening bracket counts (not one inside an
+/// address), and the query is at most [`MAX_QUERY_CHARS`] characters with no line break.
+#[must_use]
+pub fn active_query(text: &str, caret: usize) -> Option<(usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let caret = caret.min(chars.len());
+    let mut i = caret;
+    while i > 0 {
+        i -= 1;
+        let c = chars[i];
+        if c == '\n' || caret - i > MAX_QUERY_CHARS + 1 {
+            return None;
+        }
+        if c == '@' {
+            let starts = i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], '(' | '[' | '{' | '"' | '\'');
+            if !starts {
+                return None;
+            }
+            let q: String = chars[i + 1..caret].iter().collect();
+            // A name is typed without a leading space.
+            if q.starts_with(char::is_whitespace) {
+                return None;
+            }
+            return Some((i, q));
+        }
+    }
+    None
+}
+
+/// The picker of one text field.
+#[derive(Clone, Debug, Default)]
+pub struct Picker {
+    /// The field it belongs to.
+    pub field: String,
+    /// Character index of the `@`.
+    pub at: usize,
+    pub query: String,
+    pub rows: Vec<Person>,
+    pub highlight: usize,
+    /// When the query last changed (seconds).
+    changed_at: f64,
+    /// The search asked for: (request id, query).
+    asked: Option<(String, String)>,
+    /// The `@` the person closed or completed: the picker stays shut for it.
+    done_at: Option<usize>,
+    /// Searches asked for, for their ids (`s-<n>`).
+    seq: u64,
+}
+
+/// What a key did to an open picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickKey {
+    Up,
+    Down,
+    Choose,
+    Close,
+}
+
+impl Picker {
+    /// Moves the picker to another field, closed; request ids keep counting.
+    pub fn for_field(&mut self, field: &str) {
+        let seq = self.seq;
+        *self = Picker { field: field.to_owned(), seq, ..Default::default() };
+    }
+
+    /// Whether the picker shows rows now.
+    #[must_use]
+    pub fn open(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    /// Follows the field's text and caret (a character index). Returns the search to ask for
+    /// when typing has paused [`DEBOUNCE_SECS`] on a query not asked yet.
+    pub fn update(&mut self, text: &str, caret: usize, now: f64) -> Option<MentionOut> {
+        let Some((at, query)) = active_query(text, caret).filter(|(at, _)| Some(*at) != self.done_at) else {
+            self.close_rows();
+            if active_query(text, caret).is_none() {
+                self.done_at = None;
+            }
+            return None;
+        };
+        if at != self.at || query != self.query {
+            self.at = at;
+            self.query = query;
+            self.changed_at = now;
+        }
+        let asked = self.asked.as_ref().is_some_and(|(_, q)| *q == self.query);
+        if asked || now - self.changed_at < DEBOUNCE_SECS {
+            return None;
+        }
+        self.seq += 1;
+        let id = format!("s-{}", self.seq);
+        self.asked = Some((id.clone(), self.query.clone()));
+        Some(MentionOut::Search { id, q: self.query.chars().take(MAX_QUERY_CHARS).collect() })
+    }
+
+    /// How long until a search is due, in seconds, while one waits for typing to pause.
+    #[must_use]
+    pub fn due_in(&self, now: f64) -> Option<f64> {
+        let asked = self.asked.as_ref().is_some_and(|(_, q)| *q == self.query);
+        (!asked && self.done_at != Some(self.at)).then(|| (self.changed_at + DEBOUNCE_SECS - now).max(0.0))
+    }
+
+    /// The page's answer: shown when it answers the newest search, else dropped.
+    pub fn answer(&mut self, id: &str, people: Vec<Person>) {
+        if self.asked.as_ref().is_some_and(|(asked, _)| asked == id) {
+            self.rows = people.into_iter().take(MAX_ROWS).collect();
+            self.highlight = 0;
+            // No one by that name with a space typed: it was not a mention.
+            if self.rows.is_empty() && self.query.contains(char::is_whitespace) {
+                self.done_at = Some(self.at);
+            }
+        }
+    }
+
+    /// A key while rows show. `Choose` gives the row to take.
+    pub fn key(&mut self, key: PickKey) -> Option<Person> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        match key {
+            PickKey::Up => self.highlight = self.highlight.checked_sub(1).unwrap_or(self.rows.len() - 1),
+            PickKey::Down => self.highlight = (self.highlight + 1) % self.rows.len(),
+            PickKey::Choose => return self.rows.get(self.highlight).cloned(),
+            PickKey::Close => {
+                self.done_at = Some(self.at);
+                self.close_rows();
+            }
+        }
+        None
+    }
+
+    /// Takes `person` at the `@` being typed: the text with `@query` replaced by `@label `, and
+    /// the caret after it (a character index).
+    pub fn take(&mut self, text: &str, caret: usize, person: &Person) -> (String, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let (at, end) = (self.at.min(chars.len()), caret.clamp(self.at, chars.len()));
+        let token = format!("{} ", person.mention.token());
+        let mut out: String = chars[..at].iter().collect();
+        out.push_str(&token);
+        out.extend(&chars[end..]);
+        self.done_at = Some(at);
+        self.close_rows();
+        (out, at + token.chars().count())
+    }
+
+    fn close_rows(&mut self) {
+        self.rows.clear();
+        self.highlight = 0;
+    }
+}
+
+// ---------------------------------------------------------------- sending
+
+/// A committed comment entry's new mentions, waiting to be sent.
+#[derive(Clone, Debug)]
+struct Pending {
+    doc: u64,
+    entry: String,
+    mentions: Vec<Mention>,
+    since: f64,
+}
+
+/// The mentions waiting for their comment to be committed, and those already sent.
+#[derive(Debug, Default)]
+pub struct Outbox {
+    pending: Vec<Pending>,
+    /// (comment id, kind, person id) sent from this window.
+    sent: HashSet<(String, MentionKind, String)>,
+}
+
+/// A send that is due: the entry, the mentions to send and the entry's text now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Due {
+    pub entry: String,
+    pub mentions: Vec<Mention>,
+    pub text: String,
+}
+
+impl Outbox {
+    /// After a comment command: `entry` of workbook `doc` will hold `mentions`, which it did not
+    /// before.
+    pub fn expect(&mut self, doc: u64, entry: &str, mentions: Vec<Mention>, now: f64) {
+        if mentions.is_empty() || entry.is_empty() {
+            return;
+        }
+        self.pending.push(Pending { doc, entry: entry.to_owned(), mentions, since: now });
+    }
+
+    /// Whether mentions wait to be sent.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The sends due now. `workbook(doc)` is the workbook as this window has it; `settled(doc)`
+    /// says whether everything this window wrote to it is committed (no live room, or the room
+    /// confirmed every edit). A mention goes once its entry is there with it and the workbook is
+    /// settled, and never twice for the same comment and person.
+    pub fn due<'a>(&mut self, workbook: impl Fn(u64) -> Option<&'a Workbook>, settled: impl Fn(u64) -> bool, now: f64) -> Vec<Due> {
+        let mut out = Vec::new();
+        let mut keep = Vec::new();
+        for p in std::mem::take(&mut self.pending) {
+            let entry = workbook(p.doc)
+                .and_then(|wb| find_entry(wb, &p.entry).and_then(|(si, cell, k)| Some((wb.sheets.get(si)?.comments.get(&cell)?.clone(), k))));
+            match entry {
+                Some((c, k)) if settled(p.doc) => {
+                    if let Some(due) = self.take_due(&p, &c, k) {
+                        out.push(due);
+                    }
+                }
+                // Not committed yet (a queued or unconfirmed step): wait, but not for ever (a step
+                // the room took back never lands).
+                _ if now - p.since < WAIT_SECS => keep.push(p),
+                _ => log::warn!("a comment's mentions were not sent: the comment was not committed"),
+            }
+        }
+        self.pending = keep;
+        out
+    }
+
+    /// The mentions of `p` the entry still has, not sent before; marks them sent.
+    fn take_due(&mut self, p: &Pending, c: &Comment, k: usize) -> Option<Due> {
+        let now_in: Vec<Mention> = c.entry_mentions(k).to_vec();
+        let mut mentions = Vec::new();
+        for m in &p.mentions {
+            if now_in.iter().any(|n| n.key() == m.key()) && self.sent.insert((p.entry.clone(), m.kind, m.id.clone())) {
+                mentions.push(now_in.iter().find(|n| n.key() == m.key()).cloned().unwrap_or_else(|| m.clone()));
+            }
+        }
+        (!mentions.is_empty()).then(|| Due { entry: p.entry.clone(), mentions, text: c.entry_text(k).unwrap_or_default().to_owned() })
+    }
+}
+
+/// The new mentions of a comment command: those `params` asks for that the text shows, minus
+/// those the entry had before (`before`).
+#[must_use]
+pub fn new_mentions(params: &Json, before: &[Mention]) -> Vec<Mention> {
+    let text = params.get("text").and_then(Json::as_str).unwrap_or_default();
+    let asked: Vec<Mention> =
+        params.get("mentions").and_then(Json::as_array).map(|l| l.iter().filter_map(Mention::from_json).collect()).unwrap_or_default();
+    gridcraft_engine::model::mentions_in(text, &asked).into_iter().filter(|m| !before.iter().any(|b| b.key() == m.key())).collect()
+}
+
+/// A prompt in the Comments pane: these people can't open the file yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharePrompt {
+    pub comment_id: String,
+    pub people: Vec<Mention>,
+    pub excerpt: String,
+}
+
+/// All of the window's mention state.
+#[derive(Default)]
+pub struct Mentions {
+    /// The host said `mentions: true`.
+    pub enabled: bool,
+    pub picker: Picker,
+    /// The people chosen in each field's text, by field.
+    pub drafts: HashMap<String, Vec<Mention>>,
+    pub outbox: Outbox,
+    /// Sends and shares asked for, by request id: (comment id, excerpt).
+    asked: HashMap<String, (String, String)>,
+    pub prompts: Vec<SharePrompt>,
+    /// A comment the page asked to show (`focusComment`), and since when (seconds).
+    pub focus: Option<(String, f64)>,
+    /// The entry the Comments pane shows marked, and whether it still has to scroll to it.
+    pub shown: Option<String>,
+    pub scroll: bool,
+    seq: u64,
+}
+
+impl Mentions {
+    /// A request id: `m-<n>`.
+    pub fn next_id(&mut self) -> String {
+        self.seq += 1;
+        format!("m-{}", self.seq)
+    }
+
+    /// The sends for what is due, each at most [`MAX_PER_SEND`] mentions.
+    pub fn sends(&mut self, due: Vec<Due>) -> Vec<MentionOut> {
+        let mut out = Vec::new();
+        for d in due {
+            let excerpt = excerpt(&d.text);
+            for chunk in d.mentions.chunks(MAX_PER_SEND) {
+                let id = self.next_id();
+                self.asked.insert(id.clone(), (d.entry.clone(), excerpt.clone()));
+                out.push(MentionOut::Send(Request {
+                    id,
+                    comment_id: d.entry.clone(),
+                    mentions: chunk.to_vec(),
+                    excerpt: excerpt.clone(),
+                    anchor: anchor(&d.entry),
+                }));
+            }
+        }
+        out
+    }
+
+    /// The share for a prompt the person accepted.
+    pub fn share(&mut self, prompt: &SharePrompt) -> MentionOut {
+        let id = self.next_id();
+        self.asked.insert(id.clone(), (prompt.comment_id.clone(), prompt.excerpt.clone()));
+        MentionOut::Share(Request {
+            id,
+            comment_id: prompt.comment_id.clone(),
+            mentions: prompt.people.clone(),
+            excerpt: prompt.excerpt.clone(),
+            anchor: anchor(&prompt.comment_id),
+        })
+    }
+
+    /// The page answered a send: people who cannot open the file become a prompt. Returns
+    /// whether a prompt was added.
+    pub fn sent(&mut self, id: &str, need_share: Vec<Mention>) -> bool {
+        let Some((comment_id, excerpt)) = self.asked.remove(id) else { return false };
+        let people: Vec<Mention> = need_share.into_iter().filter_map(Mention::checked).collect();
+        if people.is_empty() {
+            return false;
+        }
+        self.prompts.push(SharePrompt { comment_id, people, excerpt });
+        true
+    }
+
+    /// The page answered a share or failed a request: forget it.
+    pub fn answered(&mut self, id: &str) -> bool {
+        self.asked.remove(id).is_some()
+    }
+}
+
+/// `{kind, id, label}` for each mention.
+#[must_use]
+pub fn mentions_json(list: &[Mention]) -> Json {
+    Json::Array(list.iter().map(Mention::to_json).collect())
+}
+
+/// A picker row from the page's `{kind, id, label, detail, access}`.
+#[must_use]
+pub fn person_from_json(v: &Json) -> Option<Person> {
+    let mention = Mention::from_json(v)?;
+    let detail = v.get("detail").and_then(Json::as_str).unwrap_or_default().chars().take(200).collect();
+    Some(Person { mention, detail, access: v.get("access").and_then(Json::as_bool).unwrap_or(false) })
+}
+
+#[cfg(test)]
+mod tests;

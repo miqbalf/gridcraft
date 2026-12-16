@@ -54,20 +54,23 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
 
 /// Lists comments and replies, links each to its cell, and runs delete/resolve/reopen/reply commands.
 fn comments(app: &mut SheetApp, ui: &mut Ui) {
+    // People a comment named who cannot open the file yet: ask before sharing.
+    app.mention_prompts(ui);
     let Some(d) = app.session.active() else { return };
     let Some(sh) = d.wb.active() else { return };
     let list: Vec<(String, gridcraft_engine::model::Comment)> = sh.comments.iter().map(|(c, m)| (c.a1(), m.clone())).collect();
+    // The comment the page asked to show (a mention's link) is marked, and scrolled to once.
+    let shown = app.mentions.get_mut().shown.clone();
     if list.is_empty() {
         ui.label(egui::RichText::new("No comments on this sheet yet. Select a cell and choose New Comment.").italics());
     }
     let t = crate::theme::Tokens::get(ui.ctx());
     for (cell, c) in list {
-        egui::Frame::NONE
-            .fill(if c.resolved { t.window } else { t.menu_bg })
-            .corner_radius(6.0)
-            .inner_margin(8.0)
-            .stroke(egui::Stroke::new(1.0, t.separator))
-            .show(ui, |ui| {
+        let marked = shown.as_deref().is_some_and(|id| c.find_entry(id).is_some());
+        let stroke = if marked { egui::Stroke::new(2.0, t.accent) } else { egui::Stroke::new(1.0, t.separator) };
+        let card = egui::Frame::NONE.fill(if c.resolved { t.window } else { t.menu_bg }).corner_radius(6.0).inner_margin(8.0).stroke(stroke).show(
+            ui,
+            |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     if ui.link(egui::RichText::new(&cell).strong()).clicked() {
@@ -85,6 +88,8 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
                 }
                 let key = egui::Id::unique(("reply", &cell));
                 let mut draft: String = ui.ctx().data_mut(|m| m.get_temp(key)).unwrap_or_default();
+                let field = format!("reply.{cell}");
+                let mut chosen = app.mentions.get_mut().drafts.remove(&field).unwrap_or_default();
                 // Buttons first, right to left, so the reply field gets exactly the width they leave:
                 // a field sized by a guess wider than the row pushes the resizable pane wider every frame.
                 ui.horizontal(|ui| {
@@ -96,15 +101,30 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
                             app.run_or_alert("review.resolveComment", json!({"cell": cell, "resolved": !c.resolved}));
                         }
                         let send = ui.small_button("Send").clicked();
-                        let r = ui.add(egui::TextEdit::singleline(&mut draft).hint_text("Reply…").desired_width(ui.available_width()));
+                        let width = ui.available_width();
+                        let r = crate::mentions_ui::mention_text(app, ui, &field, &mut draft, &mut chosen, false, |t| {
+                            t.hint_text("Reply…").desired_width(width)
+                        });
                         if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) || send) && !draft.is_empty() {
-                            app.run_or_alert("review.replyComment", json!({"cell": cell, "text": draft}));
+                            let mut params = json!({"cell": cell, "text": draft});
+                            if !chosen.is_empty() {
+                                params["mentions"] = crate::mentions::mentions_json(&chosen);
+                            }
+                            app.run_or_alert("review.replyComment", params);
                             draft.clear();
+                            chosen.clear();
                         }
                     });
                 });
                 ui.ctx().data_mut(|m| m.insert_temp(key, draft));
-            });
+                if !chosen.is_empty() {
+                    app.mentions.get_mut().drafts.insert(field, chosen);
+                }
+            },
+        );
+        if marked && std::mem::take(&mut app.mentions.get_mut().scroll) {
+            card.response.scroll_to_me(Some(egui::Align::Center));
+        }
         ui.add_space(6.0);
     }
 }

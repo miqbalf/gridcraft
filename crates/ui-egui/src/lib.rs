@@ -61,6 +61,8 @@ pub mod keytips;
 pub mod live;
 pub mod macro_editor;
 pub mod macro_ui;
+pub mod mentions;
+mod mentions_ui;
 pub mod objects;
 pub mod outline;
 pub mod panes;
@@ -358,6 +360,9 @@ pub struct SheetApp {
     tab_run: Option<(u64, usize, u32, CellRef)>,
     /// Automate › Macros: relative recording, recent macros, a macro's question.
     pub macros: macro_ui::MacroUi,
+    /// Comment @mentions: the picker, what waits to be sent, the share prompts ([`mentions`]).
+    /// In a cell so the dialogs' fields, drawn with the app borrowed, can use the picker.
+    pub(crate) mentions: std::cell::RefCell<mentions::Mentions>,
     pub started: f64,
     /// Every unsaved workbook has been answered for quitting (or `app.quit` asked): the next
     /// window close goes through.

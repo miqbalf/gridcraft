@@ -102,6 +102,7 @@ impl SheetApp {
             cut_text: None,
             tab_run: None,
             macros: macro_ui::MacroUi::default(),
+            mentions: Default::default(),
             started: now_ms(),
             allow_close: false,
             window_controls: false,
@@ -137,6 +138,8 @@ impl SheetApp {
         self.ensure_text_width(ctx);
         // Live co-editing: take in the other editors' changes first, so the frame draws them.
         self.live_frame(ctx);
+        // Comment mentions: the page's answers, and mentions whose comment is now committed.
+        self.mentions_frame(ctx);
         // A copy of unmerged live edits stays reachable from the info bar while it waits.
         self.keep_copies_offered();
         // The ribbon Paste's clipboard text, once the browser has answered.

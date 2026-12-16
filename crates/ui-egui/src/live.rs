@@ -354,6 +354,12 @@ impl LiveUi {
     }
 
     #[must_use]
+    /// Whether everything this window wrote to workbook `doc` is committed: it is not the live
+    /// workbook, or the room is live and has confirmed every edit (a mention is sent only then).
+    pub(crate) fn committed(&self, doc: u64) -> bool {
+        self.doc != doc || (matches!(self.live.status(), LiveStatus::Live { .. }) && self.live.core().live().unconfirmed_edits() == 0)
+    }
+
     pub fn live(&self) -> &Live {
         &self.live
     }

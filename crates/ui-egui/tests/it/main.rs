@@ -73,6 +73,7 @@ mod legacy_keytips;
 mod live;
 mod macro_editor;
 mod macros_ui;
+mod mentions;
 mod menu_hover;
 mod merge_center_label;
 mod merged_cells;
