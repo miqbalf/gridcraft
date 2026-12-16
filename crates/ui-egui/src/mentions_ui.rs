@@ -6,13 +6,12 @@ use egui::{Key, Modifiers};
 use gridcraft_engine::model::Mention;
 use serde_json::{Value as Json, json};
 
-use crate::mentions::{MentionIn, MentionOut, PickKey, SharePrompt, anchor_entry, find_entry, new_mentions};
+use crate::mentions::{
+    MentionIn, MentionOut, NOT_TOLD_TEXT, PickKey, SEND_FAILED_TEXT, SHARE_FAILED_TEXT, SharePrompt, anchor_entry, error_text, find_entry,
+    new_mentions,
+};
 use crate::{Notice, NoticeKind, SheetApp};
 
-/// Told when the page could not send a mention.
-pub const SEND_FAILED_TEXT: &str = "The mention could not be sent: {error}";
-/// Told when sharing for a mention failed for some people.
-pub const SHARE_FAILED_TEXT: &str = "The file could not be shared with {who}.";
 /// The prompt for people who cannot open the file yet.
 pub const CANT_OPEN_TEXT: &str = "{name} can't open this file.";
 pub const SHARE_AND_MENTION: &str = "Share and mention";
@@ -79,32 +78,26 @@ impl SheetApp {
             match message {
                 MentionIn::Host { mentions, focus_comment } => {
                     m.enabled = mentions;
-                    if let Some(a) = focus_comment {
-                        m.focus = Some((a, now));
-                    }
+                    m.host_focus(focus_comment, now);
                 }
                 MentionIn::SearchResult { id, people } => m.picker.answer(&id, people),
                 MentionIn::SearchFailed { id } => m.picker.answer(&id, Vec::new()),
                 MentionIn::SendResult { id, need_share, skipped } => {
-                    if !skipped.is_empty() {
-                        log::info!("{} mention(s) not sent by the page", skipped.len());
-                    }
-                    show_pane |= m.sent(&id, need_share);
-                }
-                MentionIn::SendFailed { id, error } => {
-                    if m.answered(&id) {
-                        notices.push(lang.tr_fill(SEND_FAILED_TEXT, &[("error", &error)]));
+                    let answer = m.answer_send(&id, need_share, skipped);
+                    show_pane |= answer.prompt;
+                    for (name, why) in answer.not_told {
+                        notices.push(lang.tr_fill(NOT_TOLD_TEXT, &[("name", &name), ("error", lang.tr(why))]));
                     }
                 }
                 MentionIn::ShareResult { id, failed } => {
-                    if m.answered(&id) && !failed.is_empty() {
-                        let who: Vec<&str> = failed.iter().map(|(who, _)| who.as_str()).collect();
-                        notices.push(lang.tr_fill(SHARE_FAILED_TEXT, &[("who", &who.join(", "))]));
+                    for (name, why) in m.answer_share(&id, failed) {
+                        notices.push(lang.tr_fill(SHARE_FAILED_TEXT, &[("name", &name), ("error", lang.tr(why))]));
                     }
                 }
-                MentionIn::ShareFailed { id, error } => {
+                // Not retried: the person is told plainly that nobody was reached.
+                MentionIn::SendFailed { id, error } | MentionIn::ShareFailed { id, error } => {
                     if m.answered(&id) {
-                        notices.push(lang.tr_fill(SEND_FAILED_TEXT, &[("error", &error)]));
+                        notices.push(lang.tr_fill(SEND_FAILED_TEXT, &[("error", lang.tr(error_text(&error)))]));
                     }
                 }
             }
@@ -129,8 +122,9 @@ impl SheetApp {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.01)));
         }
         let focus = m.focus.clone();
-        if let Some(text) = notices.pop() {
-            self.notice = Some(Notice { text, kind: NoticeKind::Warning, action: None });
+        // Every person not reached is named, in one notice.
+        if !notices.is_empty() {
+            self.notice = Some(Notice { text: notices.join(" "), kind: NoticeKind::Warning, action: None });
         }
         if show_pane && !self.session.comments_pane {
             let _ = self.run("review.showComments", json!({"on": true}));
@@ -215,7 +209,9 @@ impl SheetApp {
                 MentionOut::Share(r) | MentionOut::Send(r) => &r.id,
                 MentionOut::Search { id, .. } => id,
             });
-            let text = self.ui.language.tr_fill(SEND_FAILED_TEXT, &[("error", &e)]);
+            log::warn!("mention share not handed to the page: {e}");
+            let lang = self.ui.language;
+            let text = lang.tr_fill(SEND_FAILED_TEXT, &[("error", lang.tr(error_text("unavailable")))]);
             self.notice = Some(Notice { text, kind: NoticeKind::Warning, action: None });
         }
     }

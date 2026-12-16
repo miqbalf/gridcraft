@@ -155,9 +155,9 @@ fn need_share_becomes_a_prompt_and_share_carries_the_comment() {
     let MentionOut::Send(req) = &sends[0] else { panic!("a send") };
     assert_eq!(req.anchor, anchor(ENTRY));
     assert_eq!(anchor_entry(&req.anchor), Some(ENTRY));
-    assert!(m.sent(&req.id, vec![bob().mention]));
+    assert!(m.answer_send(&req.id, vec![bob().mention], vec![]).prompt);
     assert_eq!(m.prompts.len(), 1);
-    assert!(!m.sent(&req.id, vec![bob().mention]), "an answer counts once");
+    assert!(!m.answer_send(&req.id, vec![bob().mention], vec![]).prompt, "an answer counts once");
     let prompt = m.prompts.remove(0);
     let MentionOut::Share(share) = m.share(&prompt) else { panic!("a share") };
     assert_eq!((share.comment_id.as_str(), share.mentions.clone()), (ENTRY, vec![bob().mention]));
@@ -177,4 +177,54 @@ fn the_excerpt_is_cut_at_a_word() {
     let e = excerpt(&long);
     assert!(e.chars().count() <= EXCERPT_CHARS + 1 && e.ends_with("word…"), "{e}");
     assert_eq!(excerpt(" short "), "short");
+}
+
+#[test]
+fn page_codes_become_sentences_and_unknown_ones_say_unreachable() {
+    for (code, text) in [
+        ("disabled", DISABLED_TEXT),
+        ("bad_request", BAD_REQUEST_TEXT),
+        ("forbidden", FORBIDDEN_TEXT),
+        ("not_found", NOT_FOUND_TEXT),
+        ("busy", BUSY_TEXT),
+        ("unavailable", UNAVAILABLE_TEXT),
+        ("no_share_permission", NO_SHARE_PERMISSION_TEXT),
+        ("mail_share_off", MAIL_SHARE_OFF_TEXT),
+        ("share_failed", SHARE_FAILED_REASON_TEXT),
+    ] {
+        assert_eq!(error_text(code), text, "{code}");
+    }
+    assert_eq!(error_text("<b>x</b>"), UNAVAILABLE_TEXT, "a code we do not know is never shown raw");
+    assert_eq!(skip_text("mail_failed"), Some(MAIL_FAILED_TEXT));
+    assert_eq!(skip_text("notify_failed"), Some(NOTIFY_FAILED_TEXT));
+    for quiet in ["self", "unknown", "invalid", "already_sent"] {
+        assert_eq!(skip_text(quiet), None, "{quiet} is not worth telling");
+    }
+}
+
+#[test]
+fn people_not_told_are_named_by_their_label_not_their_id() {
+    let mut m = Mentions::default();
+    let sends = m.sends(vec![Due { entry: ENTRY.into(), mentions: vec![ann().mention, bob().mention], text: "@Ann Lee @Bob".into() }]);
+    let MentionOut::Send(req) = &sends[0] else { panic!("a send") };
+    let told = m.answer_send(&req.id, vec![], vec![("ann".into(), "mail_failed".into()), ("bob".into(), "already_sent".into())]);
+    assert_eq!(told.not_told, vec![("Ann Lee".to_owned(), MAIL_FAILED_TEXT)]);
+    assert!(!told.prompt);
+    let MentionOut::Share(share) = m.share(&SharePrompt { comment_id: ENTRY.into(), people: vec![bob().mention], excerpt: String::new() }) else {
+        panic!("a share")
+    };
+    let failed = m.answer_share(&share.id, vec![("bob".into(), "mail_share_off".into())]);
+    assert_eq!(failed, vec![("Bob".to_owned(), MAIL_SHARE_OFF_TEXT)]);
+    assert!(m.answer_share(&share.id, vec![("bob".into(), "share_failed".into())]).is_empty(), "an answer counts once");
+}
+
+#[test]
+fn the_same_focus_comment_again_is_not_acted_on() {
+    let mut m = Mentions::default();
+    assert!(m.host_focus(Some("c:A".into()), 1.0));
+    m.focus = None;
+    assert!(!m.host_focus(Some("c:A".into()), 2.0), "a repeated host message (page restore, closing share:false) keeps the person's place");
+    assert!(m.focus.is_none());
+    assert!(!m.host_focus(None, 3.0));
+    assert!(m.host_focus(Some("c:B".into()), 4.0), "another comment is shown");
 }

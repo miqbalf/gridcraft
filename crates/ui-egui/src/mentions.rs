@@ -405,11 +405,14 @@ pub struct Mentions {
     /// The people chosen in each field's text, by field.
     pub drafts: HashMap<String, Vec<Mention>>,
     pub outbox: Outbox,
-    /// Sends and shares asked for, by request id: (comment id, excerpt).
-    asked: HashMap<String, (String, String)>,
+    /// Sends and shares asked for, by request id.
+    asked: HashMap<String, Asked>,
     pub prompts: Vec<SharePrompt>,
     /// A comment the page asked to show (`focusComment`), and since when (seconds).
     pub focus: Option<(String, f64)>,
+    /// The last `focusComment` taken: the page repeats it (a restored page, the closing host
+    /// message), and the same value again must not move the person's place.
+    last_focus: Option<String>,
     /// The entry the Comments pane shows marked, and whether it still has to scroll to it.
     pub shown: Option<String>,
     pub scroll: bool,
@@ -430,7 +433,7 @@ impl Mentions {
             let excerpt = excerpt(&d.text);
             for chunk in d.mentions.chunks(MAX_PER_SEND) {
                 let id = self.next_id();
-                self.asked.insert(id.clone(), (d.entry.clone(), excerpt.clone()));
+                self.asked.insert(id.clone(), Asked { comment_id: d.entry.clone(), excerpt: excerpt.clone(), mentions: chunk.to_vec() });
                 out.push(MentionOut::Send(Request {
                     id,
                     comment_id: d.entry.clone(),
@@ -446,7 +449,8 @@ impl Mentions {
     /// The share for a prompt the person accepted.
     pub fn share(&mut self, prompt: &SharePrompt) -> MentionOut {
         let id = self.next_id();
-        self.asked.insert(id.clone(), (prompt.comment_id.clone(), prompt.excerpt.clone()));
+        self.asked
+            .insert(id.clone(), Asked { comment_id: prompt.comment_id.clone(), excerpt: prompt.excerpt.clone(), mentions: prompt.people.clone() });
         MentionOut::Share(Request {
             id,
             comment_id: prompt.comment_id.clone(),
@@ -456,21 +460,109 @@ impl Mentions {
         })
     }
 
-    /// The page answered a send: people who cannot open the file become a prompt. Returns
-    /// whether a prompt was added.
-    pub fn sent(&mut self, id: &str, need_share: Vec<Mention>) -> bool {
-        let Some((comment_id, excerpt)) = self.asked.remove(id) else { return false };
-        let people: Vec<Mention> = need_share.into_iter().filter_map(Mention::checked).collect();
-        if people.is_empty() {
-            return false;
+    /// The page answered a send: people who cannot open the file become a prompt, and those it
+    /// could not reach are named by their label with why ([`skip_text`]).
+    pub fn answer_send(&mut self, id: &str, need_share: Vec<Mention>, skipped: Vec<(String, String)>) -> SendAnswer {
+        let Some(asked) = self.asked.remove(id) else { return SendAnswer::default() };
+        let not_told = named(&asked.mentions, skipped.iter().filter_map(|(who, why)| Some((who, skip_text(why)?))));
+        let people: Vec<Mention> = need_share
+            .into_iter()
+            .filter_map(Mention::checked)
+            .map(|m| asked.mentions.iter().find(|a| a.key() == m.key()).cloned().unwrap_or(m))
+            .collect();
+        let prompt = !people.is_empty();
+        if prompt {
+            self.prompts.push(SharePrompt { comment_id: asked.comment_id, people, excerpt: asked.excerpt });
         }
-        self.prompts.push(SharePrompt { comment_id, people, excerpt });
-        true
+        SendAnswer { prompt, not_told }
     }
 
-    /// The page answered a share or failed a request: forget it.
+    /// The page answered a share: the people it could not share with, by label, with why.
+    pub fn answer_share(&mut self, id: &str, failed: Vec<(String, String)>) -> Vec<(String, &'static str)> {
+        let Some(asked) = self.asked.remove(id) else { return Vec::new() };
+        named(&asked.mentions, failed.iter().map(|(who, why)| (who, error_text(why))))
+    }
+
+    /// The page failed a request: forget it. Whether it was ours.
     pub fn answered(&mut self, id: &str) -> bool {
         self.asked.remove(id).is_some()
+    }
+
+    /// The host's `focusComment`: taken (true) when it is a new value.
+    pub fn host_focus(&mut self, focus: Option<String>, now: f64) -> bool {
+        let Some(f) = focus.filter(|f| self.last_focus.as_ref() != Some(f)) else { return false };
+        self.last_focus = Some(f.clone());
+        self.focus = Some((f, now));
+        true
+    }
+}
+
+/// A send or share asked for: its comment, excerpt and the people in it.
+#[derive(Clone, Debug)]
+struct Asked {
+    comment_id: String,
+    excerpt: String,
+    mentions: Vec<Mention>,
+}
+
+/// What a send's answer asks the window to show.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SendAnswer {
+    /// A "can't open this file" prompt was added.
+    pub prompt: bool,
+    /// People not reached: (label, why).
+    pub not_told: Vec<(String, &'static str)>,
+}
+
+/// (label, text) for each (person id, text), the label from the request's mentions; a person
+/// the request did not name is left out (the page's id is not shown).
+fn named<'a>(mentions: &[Mention], list: impl Iterator<Item = (&'a String, &'static str)>) -> Vec<(String, &'static str)> {
+    list.filter_map(|(who, text)| mentions.iter().find(|m| m.id == *who).map(|m| (m.label.clone(), text))).collect()
+}
+
+/// Told when the page could not send or share at all: `{error}` is [`error_text`].
+pub const SEND_FAILED_TEXT: &str = "The mention could not be sent: {error}";
+/// Told for each person not reached: `{error}` is [`skip_text`].
+pub const NOT_TOLD_TEXT: &str = "{name} was not told: {error}";
+/// Told for each person the file could not be shared with: `{error}` is [`error_text`].
+pub const SHARE_FAILED_TEXT: &str = "Couldn't share with {name}: {error}";
+pub const DISABLED_TEXT: &str = "mentions are turned off on this server";
+pub const BAD_REQUEST_TEXT: &str = "the server did not accept the request";
+pub const FORBIDDEN_TEXT: &str = "you are not allowed to do that";
+pub const NOT_FOUND_TEXT: &str = "the file was not found";
+pub const BUSY_TEXT: &str = "the server is busy, try again in a moment";
+pub const UNAVAILABLE_TEXT: &str = "the server could not be reached";
+pub const NO_SHARE_PERMISSION_TEXT: &str = "you are not allowed to share this file";
+pub const MAIL_SHARE_OFF_TEXT: &str = "sharing by email is turned off on this server";
+pub const SHARE_FAILED_REASON_TEXT: &str = "the file could not be shared";
+pub const NOTIFY_FAILED_TEXT: &str = "the notification could not be delivered";
+pub const MAIL_FAILED_TEXT: &str = "the email could not be sent";
+
+/// The sentence for a page's error code; a code this build does not know reads as unreachable
+/// (it is never shown raw).
+#[must_use]
+pub fn error_text(code: &str) -> &'static str {
+    match code {
+        "disabled" => DISABLED_TEXT,
+        "bad_request" => BAD_REQUEST_TEXT,
+        "forbidden" => FORBIDDEN_TEXT,
+        "not_found" => NOT_FOUND_TEXT,
+        "busy" => BUSY_TEXT,
+        "no_share_permission" => NO_SHARE_PERMISSION_TEXT,
+        "mail_share_off" => MAIL_SHARE_OFF_TEXT,
+        "share_failed" => SHARE_FAILED_REASON_TEXT,
+        _ => UNAVAILABLE_TEXT,
+    }
+}
+
+/// Why one person was skipped, when it is worth telling: the notification or the email did not
+/// go out. `self`, `unknown`, `invalid` and `already_sent` are not told.
+#[must_use]
+pub fn skip_text(reason: &str) -> Option<&'static str> {
+    match reason {
+        "notify_failed" => Some(NOTIFY_FAILED_TEXT),
+        "mail_failed" => Some(MAIL_FAILED_TEXT),
+        _ => None,
     }
 }
 
