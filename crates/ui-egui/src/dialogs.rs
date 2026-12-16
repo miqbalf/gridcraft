@@ -547,17 +547,20 @@ impl Dialog {
             ),
             "comment" => {
                 let threaded = p("threaded").as_bool().unwrap_or(true);
-                let existing = app
-                    .session
-                    .active()
-                    .and_then(|d| d.wb.active().and_then(|s| s.comments.get(&d.selection.active).map(|c| c.text.clone())))
-                    .unwrap_or_default();
+                let found = app.session.active().and_then(|d| d.wb.active().and_then(|s| s.comments.get(&d.selection.active).cloned()));
+                let existing = found.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+                // Editing a comment keeps who it mentions, as far as the text still names them.
+                let mentions = found.filter(|c| c.threaded && threaded).map(|c| c.entry_mentions(0).to_vec()).unwrap_or_default();
                 Dialog::form(
                     if threaded { "comment" } else { "note" },
                     if threaded { "New Comment" } else { "New Note" },
                     if threaded { "review.newComment" } else { "review.newNote" },
                     vec![Text { key: "text", label: if threaded { "Start a conversation:" } else { "Note:" } }],
-                    json!({"text": existing}),
+                    if threaded {
+                        json!({"text": existing, "mentions": crate::mentions::mentions_json(&mentions)})
+                    } else {
+                        json!({"text": existing})
+                    },
                 )
             }
             // Asks before a web or e-mail link leaves the workbook. OK opens it through

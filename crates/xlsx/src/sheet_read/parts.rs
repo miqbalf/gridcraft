@@ -2,6 +2,7 @@ use super::{
     AutoFilter, CellRef, Comment, Ctx, El, FilterCriterion, HashMap, MAX_COLS, MAX_ROWS, NoteBox, NoteCorner, RangeRef, Sheet, Table, TableColumn,
     TotalsFn, XmlColumnPr, from_file, xml,
 };
+use gridcraft_model::Mention;
 
 /// `rels` maps relationship ids to relationships (the first of duplicate ids). `budget` counts the
 /// cells and bytes this sheet's hyperlinks have copied so far, across `<hyperlinks>` blocks.
@@ -74,9 +75,21 @@ pub(super) fn apply_craft_comments(comments: &craft_xlsx::Comments, sheet: &mut 
         {
             text = rest.strip_prefix('\n').unwrap_or(rest).to_string();
         }
-        sheet
-            .comments
-            .insert(cell, Comment { author, text, replies: vec![], threaded: false, resolved: false, visible: false, dates: vec![], note_box: None });
+        sheet.comments.insert(
+            cell,
+            Comment {
+                author,
+                text,
+                replies: vec![],
+                threaded: false,
+                resolved: false,
+                visible: false,
+                dates: vec![],
+                note_box: None,
+                ids: vec![],
+                mentions: vec![],
+            },
+        );
     }
 }
 
@@ -159,28 +172,41 @@ pub fn read_autofilter(cx: &mut Ctx<'_>, e: &El) -> Option<AutoFilter> {
 
 pub(super) fn read_threaded(cx: &Ctx<'_>, x: &El, sheet: &mut Sheet) {
     let mut by_id: HashMap<String, CellRef> = HashMap::new();
-    let mut replies: Vec<(String, String, String, String)> = vec![];
+    // (parent, author, text, date, own id, mentions)
+    let mut replies: Vec<(String, String, String, String, String, Vec<Mention>)> = vec![];
     for t in x.kids("threadedComment") {
         let Some(cell) = t.attr("ref").and_then(CellRef::parse) else { continue };
-        let author = t.attr("personId").and_then(|p| cx.persons.get(p)).cloned().unwrap_or_default();
+        let author = t.attr("personId").and_then(|p| cx.persons.get(p)).map(|p| p.0.clone()).unwrap_or_default();
         let text = t.child("text").map(|e| e.text.clone()).unwrap_or_default();
         let date = t.attr("dT").unwrap_or("").to_string();
+        let own = t.attr("id").filter(|id| gridcraft_model::is_entry_id(id)).unwrap_or("").to_string();
+        let mentions = read_mentions(cx, t, &text);
         match t.attr("parentId") {
-            Some(p) => replies.push((p.to_string(), author, text, date)),
+            Some(p) => replies.push((p.to_string(), author, text, date, own, mentions)),
             None => {
                 if let Some(id) = t.attr("id") {
                     by_id.insert(id.to_string(), cell);
                 }
                 let dates = if date.is_empty() { vec![] } else { vec![date] };
-                sheet.comments.insert(
-                    cell,
-                    Comment { author, text, replies: vec![], threaded: true, resolved: t.flag("done", false), visible: false, dates, note_box: None },
-                );
+                let mut c = Comment {
+                    author,
+                    text,
+                    replies: vec![],
+                    threaded: true,
+                    resolved: t.flag("done", false),
+                    visible: false,
+                    dates,
+                    note_box: None,
+                    ids: vec![],
+                    mentions: vec![],
+                };
+                keep_mentions(&mut c, 0, own, &mentions);
+                sheet.comments.insert(cell, c);
             }
         }
     }
     // Replies in file order; ones whose thread is missing are dropped.
-    for (parent, author, text, date) in replies {
+    for (parent, author, text, date, own, mentions) in replies {
         if let Some(c) = by_id.get(&parent)
             && let Some(cm) = sheet.comments.get_mut(c)
         {
@@ -193,6 +219,53 @@ pub(super) fn read_threaded(cx: &Ctx<'_>, x: &El, sheet: &mut Sheet) {
                 cm.dates.push(date);
             }
             cm.replies.push((author, text));
+            let k = cm.replies.len();
+            keep_mentions(cm, k, own, &mentions);
         }
     }
+}
+
+/// An entry's `<mentions>` that name a person GridCraft knows (`nc:` or `mailto:` user id, see
+/// [`Mention::from_person_id`]), labelled as the text shows them. Mentions of another app's
+/// directory stay plain text.
+fn read_mentions(cx: &Ctx<'_>, t: &El, text: &str) -> Vec<Mention> {
+    let Some(list) = t.child("mentions") else { return vec![] };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut out: Vec<Mention> = vec![];
+    for m in list.kids("mention").take(gridcraft_model::MAX_MENTIONS) {
+        let Some((name, user)) = m.attr("mentionpersonId").and_then(|p| cx.persons.get(p)) else { continue };
+        // The text at the mention's place, when it is `@label`; else the person's name.
+        let shown = match (m.attr_u32("startIndex"), m.attr_u32("length")) {
+            (Some(start), Some(len)) => units
+                .get(start as usize..(start as usize).saturating_add(len as usize))
+                .map(String::from_utf16_lossy)
+                .and_then(|s| s.strip_prefix('@').map(str::to_owned)),
+            _ => None,
+        };
+        if let Some(mention) = Mention::from_person_id(user, shown.as_deref().unwrap_or(name)) {
+            out.push(mention);
+        }
+    }
+    out
+}
+
+/// Gives entry `k` its file id and the mentions its text shows. An id GridCraft minted (a
+/// mention's comment id, which a sent mail links to) is kept even when the mention is gone, so
+/// the link still resolves; the placeholder ids a save writes for entries that had none
+/// ([`is_placeholder_id`]) are not, so a comment without ids reads back as it was.
+fn keep_mentions(c: &mut Comment, k: usize, own: String, mentions: &[Mention]) {
+    if own.is_empty() {
+        return;
+    }
+    let named = !gridcraft_model::mentions_in(c.entry_text(k).unwrap_or_default(), mentions).is_empty();
+    if named || !is_placeholder_id(&own) {
+        c.set_entry_mentions(k, mentions, || own);
+    }
+}
+
+/// The ids a save writes for threaded entries without one of their own
+/// (`sheet_write::parts::thread_ids`: `{SSSSSSSS-0000-4000-8001-NNNNNNNNNNNN}`). Ids other apps
+/// write are kept like ours: they are the entries' own.
+fn is_placeholder_id(id: &str) -> bool {
+    id.get(9..25).is_some_and(|mid| mid.eq_ignore_ascii_case("-0000-4000-8001-"))
 }

@@ -33,6 +33,10 @@ mod host_save;
 mod hostmode;
 #[cfg(any(target_arch = "wasm32", test))]
 mod live_ticket;
+#[cfg(target_arch = "wasm32")]
+mod mention;
+#[cfg(any(target_arch = "wasm32", test))]
+mod mention_msg;
 #[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
 #[cfg(target_arch = "wasm32")]

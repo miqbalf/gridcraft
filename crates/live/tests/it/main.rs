@@ -16,6 +16,8 @@ mod gate;
 #[cfg(feature = "test-util")]
 mod junk;
 #[cfg(feature = "test-util")]
+mod mentions;
+#[cfg(feature = "test-util")]
 mod ordered;
 #[cfg(feature = "test-util")]
 mod presence;

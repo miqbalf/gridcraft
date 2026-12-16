@@ -132,8 +132,11 @@ pub struct Out {
     pub vmls: u32,
     pub vml_block: u32,
     pub ctrl_props: u32,
-    /// Authors of threaded comments, in first-use order; written to `xl/persons/person.xml`.
-    pub persons: Vec<String>,
+    /// Authors of threaded comments and the people they mention, in first-use order; written
+    /// to `xl/persons/person.xml`.
+    pub persons: Vec<Person>,
+    /// "Remove personal information on save": who a comment mentions is not saved either.
+    pub private: bool,
     pub table_id: u32,
     pub dynamic_arrays: bool,
     pub needs_calc: bool,
@@ -176,6 +179,25 @@ impl Out {
     }
     pub fn default_type(&mut self, ext: &str, ct: &str) {
         self.defaults.entry(ext.to_string()).or_insert_with(|| ct.to_string());
+    }
+}
+
+/// A person of `xl/persons/person.xml`: a comment author (`user_id` is the name, as before) or
+/// someone a comment mentions (`user_id` is [`gridcraft_model::Mention::person_id`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Person {
+    pub name: String,
+    pub user_id: String,
+}
+
+impl Person {
+    /// The index of the person in `persons`, added when new: an author by name, a mentioned
+    /// person by stable id.
+    pub fn index(persons: &mut Vec<Person>, name: &str, user_id: &str) -> usize {
+        persons.iter().position(|p| p.user_id == user_id && (p.name == name || user_id != name)).unwrap_or_else(|| {
+            persons.push(Person { name: name.to_string(), user_id: user_id.to_string() });
+            persons.len() - 1
+        })
     }
 }
 
@@ -289,6 +311,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         vml_block: 0,
         ctrl_props: 0,
         persons: vec![],
+        private: wb.remove_personal_info,
         table_id: 0,
         dynamic_arrays: false,
         needs_calc: false,
@@ -422,9 +445,9 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     }
     if !out.persons.is_empty() {
         let mut x = format!("{XML_DECL}<personList xmlns=\"{NS_THREADED}\" xmlns:x=\"{NS_MAIN}\">");
-        for (i, name) in out.persons.iter().enumerate() {
-            let n = esc_attr(name);
-            let _ = write!(x, "<person displayName=\"{n}\" id=\"{}\" userId=\"{n}\" providerId=\"None\"/>", person_guid(i));
+        for (i, p) in out.persons.iter().enumerate() {
+            let (n, u) = (esc_attr(&p.name), esc_attr(&p.user_id));
+            let _ = write!(x, "<person displayName=\"{n}\" id=\"{}\" userId=\"{u}\" providerId=\"None\"/>", person_guid(i));
         }
         x.push_str("</personList>");
         out.part("xl/persons/person.xml", Some(CT_PERSONS), x.into_bytes());

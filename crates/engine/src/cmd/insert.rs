@@ -196,10 +196,24 @@ pub fn specs() -> Vec<CommandSpec> {
             open_link
         ),
         cmd!("review.newNote", "New Note", ["Review", "Notes"], Some("Shift+F2"), "{cell?, text, author?}", has_doc, |s, p| comment(s, p, false)),
-        cmd!("review.newComment", "New Comment", ["Review", "Comments"], Some("Cmd+Shift+F2"), "{cell?, text, author?}", has_doc, |s, p| comment(
-            s, p, true
-        )),
-        cmd!("review.replyComment", "Reply", [], None, "{cell?, text, author?}", has_doc, reply_comment),
+        cmd!(
+            "review.newComment",
+            "New Comment",
+            ["Review", "Comments"],
+            Some("Cmd+Shift+F2"),
+            "{cell?, text, author?, mentions?: [{kind: \"user\"|\"email\", id, label}] (kept where the text shows @label), id?: \"{GUID}\" (a new mentioning entry's id)} -> {cell, id?}",
+            has_doc,
+            |s, p| comment(s, p, true)
+        ),
+        cmd!(
+            "review.replyComment",
+            "Reply",
+            [],
+            None,
+            "{cell?, text, author?, mentions?: [{kind: \"user\"|\"email\", id, label}] (kept where the text shows @label), id?: \"{GUID}\" (a new mentioning entry's id)} -> {cell, id?}",
+            has_doc,
+            reply_comment
+        ),
         cmd!("review.resolveComment", "Resolve Thread", [], None, "{cell?, resolved?: true}", has_doc, resolve_comment),
         cmd!("review.deleteComment", "Delete Comment", ["Review", "Comments"], None, "{cell?}", has_doc, delete_comment),
         cmd!("review.showNote", "Show/Hide Note", ["Review", "Notes"], None, "{cell?}", has_doc, show_note),

@@ -42,6 +42,8 @@ mod tests {
                 visible: false,
                 dates: vec![],
                 note_box: None,
+                ids: vec![],
+                mentions: vec![],
             },
         );
         s.hyperlinks.insert(c3, Hyperlink { target: "Sheet1!A1".into(), tooltip: Some("jump".into()), external: false });

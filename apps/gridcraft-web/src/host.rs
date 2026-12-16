@@ -32,6 +32,10 @@
 //!   Otherwise Share says "No Nextcloud connected" and does nothing else.
 //! - `gridcraft:dirty` whenever unsaved changes appear or go away, `gridcraft:failed` when the
 //!   app couldn't start.
+//! - Comment @mentions (`?host=parent` only, `crate::mention`): `gridcraft:host` with
+//!   `mentions: true` turns the `@` picker on, and `focusComment` shows a comment. The app asks
+//!   `gridcraft:mention-search`, `mention-send` and `mention-share`; see
+//!   `docs/comment-mentions.md`.
 //!
 //! # Live editing (`craft-live/1`, `?host=parent` only)
 //!

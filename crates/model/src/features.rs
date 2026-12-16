@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::style::{Color, Style};
 
+mod mention;
 mod pivot;
 mod print;
+
+pub use mention::{MAX_MENTIONS, Mention, MentionKind, is_email, is_entry_id, mentions_in, new_entry_id};
 
 pub use pivot::{
     PIVOT_INDEXER, PivotCalcField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexer, PivotItemRef, PivotLayout,
@@ -360,6 +363,14 @@ pub struct Comment {
     /// here, or a file without the shape) writes the default box next to the cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_box: Option<NoteBox>,
+    /// Threaded comments: each entry's stable id (`ids[0]` the thread, `ids[i + 1]` reply i),
+    /// GUID-shaped as in the file; empty when the entry has none. Entries that mention someone
+    /// have one: it is the comment id the mention is sent with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    /// Threaded comments: the people each entry mentions, indexed like `ids` ([`Mention`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Vec<Mention>>,
 }
 
 /// A note box's place and size, from the note's VML shape: Excel's `<x:Anchor>` with its corners

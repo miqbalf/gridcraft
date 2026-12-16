@@ -198,16 +198,36 @@ pub(super) fn table_xml(t: &Table, cols: &[String], name: &str, id: u32, out: &m
     s
 }
 
-/// Ids of the threaded comments of sheet `si`: the thread's id, then one per reply. GUID-shaped
-/// and deterministic; they only need to be unique within the file.
+/// Ids of the threaded comments of sheet `si`: the thread's id, then one per reply. An entry's
+/// own id ([`gridcraft_model::Comment::ids`], which mentions are sent with) is kept when it is
+/// GUID-shaped and not taken; the others are GUID-shaped and deterministic, unique in the file.
 pub(super) fn thread_ids(sheet: &Sheet, si: usize) -> BTreeMap<CellRef, Vec<String>> {
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in sheet.comments.values().filter(|c| c.threaded) {
+        for k in 0..c.entry_count() {
+            if let Some(id) = c.entry_id(k).filter(|id| gridcraft_model::is_entry_id(id)) {
+                taken.insert(id.to_ascii_uppercase());
+            }
+        }
+    }
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seq: u64 = 0;
     let mut ids = BTreeMap::new();
     for (cell, c) in sheet.comments.iter().filter(|(_, c)| c.threaded) {
-        let v: Vec<String> = (0..=c.replies.len())
-            .map(|_| {
-                seq += 1;
-                format!("{{{:08X}-0000-4000-8001-{:012X}}}", si as u64 & 0xFFFF_FFFF, seq & 0xFFFF_FFFF_FFFF)
+        let v: Vec<String> = (0..c.entry_count())
+            .map(|k| {
+                if let Some(own) = c.entry_id(k).filter(|id| gridcraft_model::is_entry_id(id))
+                    && used.insert(own.to_ascii_uppercase())
+                {
+                    return own.to_string();
+                }
+                loop {
+                    seq += 1;
+                    let id = format!("{{{:08X}-0000-4000-8001-{:012X}}}", si as u64 & 0xFFFF_FFFF, seq & 0xFFFF_FFFF_FFFF);
+                    if !taken.contains(&id) && used.insert(id.clone()) {
+                        return id;
+                    }
+                }
             })
             .collect();
         ids.insert(*cell, v);
@@ -277,15 +297,12 @@ fn iso_datetime(d: &str) -> bool {
         && b.get(19..).is_some_and(|rest| rest.iter().all(|c| c.is_ascii_digit() || b".:+-Z".contains(c)))
 }
 
-/// `xl/threadedComments/threadedCommentN.xml`: each thread, then its replies (`parentId`).
-pub(super) fn threaded_xml(sheet: &Sheet, ids: &BTreeMap<CellRef, Vec<String>>, persons: &mut Vec<String>) -> String {
-    let mut person = |name: &str| {
-        let i = persons.iter().position(|p| p == name).unwrap_or_else(|| {
-            persons.push(name.to_string());
-            persons.len() - 1
-        });
-        crate::write::person_guid(i)
-    };
+/// `xl/threadedComments/threadedCommentN.xml`: each thread, then its replies (`parentId`). An
+/// entry that mentions people lists them in `<mentions>`, each a person of the persons part (by
+/// stable id) and where its `@label` is in the text, in UTF-16 units ([MS-XLSX] `CT_Mention`).
+/// With `private` ("Remove personal information on save") no mentions are written; the text
+/// keeps the names.
+pub(super) fn threaded_xml(sheet: &Sheet, ids: &BTreeMap<CellRef, Vec<String>>, persons: &mut Vec<crate::write::Person>, private: bool) -> String {
     let mut s = format!("{XML_DECL}<ThreadedComments xmlns=\"{NS_THREADED}\" xmlns:x=\"{NS_MAIN}\">");
     for (cell, id) in ids {
         let Some(c) = sheet.comments.get(cell) else { continue };
@@ -300,17 +317,65 @@ pub(super) fn threaded_xml(sheet: &Sheet, ids: &BTreeMap<CellRef, Vec<String>>, 
                 (0, _) | (_, None) => String::new(),
                 (_, Some(parent)) => format!(" parentId=\"{parent}\""),
             };
+            let person = crate::write::person_guid(crate::write::Person::index(persons, author, author));
+            let mentions = if private { String::new() } else { mentions_xml(text, own, c.entry_mentions(k), persons) };
             let _ = write!(
                 s,
-                "<threadedComment ref=\"{}\"{date} personId=\"{}\" id=\"{own}\"{tail}><text>{}</text></threadedComment>",
+                "<threadedComment ref=\"{}\"{date} personId=\"{person}\" id=\"{own}\"{tail}><text>{}</text>{mentions}</threadedComment>",
                 cell.a1(),
-                person(author),
                 esc(text)
             );
         }
     }
     s.push_str("</ThreadedComments>");
     s
+}
+
+/// An entry's `<mentions>`: each mention the text shows, at its first `@label` not taken by an
+/// earlier one; empty when there is none.
+fn mentions_xml(text: &str, entry: &str, mentions: &[gridcraft_model::Mention], persons: &mut Vec<crate::write::Person>) -> String {
+    let mut out = String::new();
+    let mut from = 0usize;
+    let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
+    for (n, m) in gridcraft_model::mentions_in(text, mentions).iter().enumerate() {
+        let token = m.token();
+        // The first occurrence that no earlier mention marked.
+        let mut at = None;
+        let mut search = 0usize;
+        while let Some(i) = text.get(search..).and_then(|t| t.find(&token)) {
+            let start = search + i;
+            let range = start..start + token.len();
+            if !taken.iter().any(|r| r.start < range.end && range.start < r.end) {
+                at = Some(range);
+                break;
+            }
+            search = start + token.len();
+        }
+        let Some(range) = at else { continue };
+        let start16 = text[..range.start].encode_utf16().count();
+        let len16 = token.encode_utf16().count();
+        taken.push(range);
+        from += 1;
+        let person = crate::write::person_guid(crate::write::Person::index(persons, &m.label, &m.person_id()));
+        let mention_id = mention_guid(entry, n);
+        let _ = write!(out, "<mention mentionpersonId=\"{person}\" mentionId=\"{mention_id}\" startIndex=\"{start16}\" length=\"{len16}\"/>");
+    }
+    if from == 0 { String::new() } else { format!("<mentions>{out}</mentions>") }
+}
+
+/// The id of the `n`-th mention of an entry: GUID-shaped, a hash of the entry's id and `n`, so
+/// the same file writes the same ids and two entries' mentions do not share one.
+fn mention_guid(entry: &str, n: usize) -> String {
+    let fnv = |seed: u64| {
+        let mut h = seed;
+        for b in entry.bytes().chain((n as u64).to_le_bytes()) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    };
+    let (a, b) = (fnv(0xCBF2_9CE4_8422_2325), fnv(0x8422_2325_CBF2_9CE4));
+    format!("{{{:08X}-{:04X}-4{:03X}-8{:03X}-{:012X}}}", a >> 32, (a >> 16) & 0xFFFF, a & 0xFFF, b >> 52, b & 0xFFFF_FFFF_FFFF)
 }
 
 /// A protection password hash as attributes, each name preceded by `prefix` (see

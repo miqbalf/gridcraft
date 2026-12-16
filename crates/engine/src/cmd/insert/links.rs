@@ -99,6 +99,8 @@ pub(super) fn comment(s: &mut Session, p: &Json, threaded: bool) -> Result<Json>
     let text = str_param(p, "text").unwrap_or("").to_string();
     let named = str_param(p, "author").map(str::to_string);
     let author = named.clone().unwrap_or_else(|| s.prefs.user_name.clone());
+    let asked = mention_params(p);
+    let given = given_id(p);
     edit(s, |cx| {
         let comments = &mut cx.sheet_mut(sheet)?.comments;
         // Writing a note on a cell that has one edits it, as Excel's Edit Note does: the box, the
@@ -108,23 +110,61 @@ pub(super) fn comment(s: &mut Session, p: &Json, threaded: bool) -> Result<Json>
             if let Some(author) = named.clone() {
                 c.author = author;
             }
-            return Ok(json!({"cell": at.a1()}));
+            // Without a new list, the mentions the edited text still shows stay.
+            let id = mention_entry(c, 0, asked.as_deref(), given.clone());
+            return Ok(json!({"cell": at.a1(), "id": id}));
         }
-        comments.insert(
-            at,
-            Comment {
-                author: author.clone(),
-                text: text.clone(),
-                replies: vec![],
-                threaded,
-                resolved: false,
-                visible: false,
-                dates: vec![],
-                note_box: None,
-            },
-        );
-        Ok(json!({"cell": at.a1()}))
+        let mut c = Comment {
+            author: author.clone(),
+            text: text.clone(),
+            replies: vec![],
+            threaded,
+            resolved: false,
+            visible: false,
+            dates: vec![],
+            note_box: None,
+            ids: vec![],
+            mentions: vec![],
+        };
+        let id = mention_entry(&mut c, 0, asked.as_deref(), given.clone());
+        comments.insert(at, c);
+        Ok(json!({"cell": at.a1(), "id": id}))
     })
+}
+
+/// The `mentions` parameter, each checked (bad ones are left out); `None` when not given.
+fn mention_params(p: &Json) -> Option<Vec<gridcraft_model::Mention>> {
+    let list = p.get("mentions")?.as_array()?;
+    Some(list.iter().filter_map(gridcraft_model::Mention::from_json).take(gridcraft_model::MAX_MENTIONS).collect())
+}
+
+/// The `id` parameter when it is GUID-shaped: the id the caller chose for a new entry (a live
+/// step runs later, so the caller must know it before).
+fn given_id(p: &Json) -> Option<String> {
+    str_param(p, "id").filter(|id| gridcraft_model::is_entry_id(id)).map(str::to_owned)
+}
+
+/// Keeps entry `k`'s mentions (a threaded comment's only): `asked`, or without it those it has,
+/// as far as its text still shows them. An entry that mentions someone gets an id: `given`, or
+/// a new one. Returns that id.
+fn mention_entry(c: &mut Comment, k: usize, asked: Option<&[gridcraft_model::Mention]>, given: Option<String>) -> Option<String> {
+    if !c.threaded {
+        return None;
+    }
+    let list = match asked {
+        Some(list) => list.to_vec(),
+        None => c.entry_mentions(k).to_vec(),
+    };
+    let text = c.entry_text(k)?.to_owned();
+    if gridcraft_model::mentions_in(&text, &list).is_empty() && c.entry_id(k).is_none() && given.is_none() {
+        // Nothing to name and no id asked for: the comment stays as it was.
+        if c.mentions.get(k).is_some_and(|m| !m.is_empty()) {
+            c.set_entry_mentions(k, &[], String::new);
+        }
+        return None;
+    }
+    let author = c.entry_author(k).unwrap_or_default().to_owned();
+    c.set_entry_mentions(k, &list, || given.unwrap_or_else(|| gridcraft_model::new_entry_id(&author, &text, k)))
 }
 
 pub(super) fn reply_comment(s: &mut Session, p: &Json) -> Result<Json> {
@@ -132,10 +172,14 @@ pub(super) fn reply_comment(s: &mut Session, p: &Json) -> Result<Json> {
     let at = cell_param_on(s, p, "cell", sheet)?.unwrap_or(s.doc()?.selection.active);
     let text = str_param(p, "text").unwrap_or("").to_string();
     let author = str_param(p, "author").map(str::to_string).unwrap_or_else(|| s.prefs.user_name.clone());
+    let asked = mention_params(p);
+    let given = given_id(p);
     edit(s, |cx| {
         let c = cx.sheet_mut(sheet)?.comments.get_mut(&at).ok_or_else(|| EngineError::Other("There's no comment in this cell.".into()))?;
         c.replies.push((author.clone(), text.clone()));
-        Ok(Json::Null)
+        let k = c.replies.len();
+        let id = if asked.is_some() || given.is_some() { mention_entry(c, k, asked.as_deref(), given.clone()) } else { None };
+        Ok(json!({"cell": at.a1(), "id": id}))
     })
 }
 

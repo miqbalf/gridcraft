@@ -119,6 +119,8 @@ fn a_move_of_a_note_is_refused_whole_and_nothing_changes() {
         visible: false,
         dates: Vec::new(),
         note_box: None,
+        ids: vec![],
+        mentions: vec![],
     };
     wb.sheet_mut(0).unwrap().comments.insert(a1("A1"), note);
     let mut room = Room::with(2, io::save_bytes(&wb, FILE).unwrap(), None);
