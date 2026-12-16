@@ -65,6 +65,8 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, cc.egui_ctx.clone());
                         bridge.listen_live(live_events.clone(), live.joining(), cc.egui_ctx.clone());
+                        // Comment @mentions (`gridcraft:host` `mentions: true`), framed only.
+                        services.mentions = crate::mention::connect(cc.egui_ctx.clone());
                     }
                     let mut app = SheetApp::new(session, services);
                     app.ui.system_theme = true;
