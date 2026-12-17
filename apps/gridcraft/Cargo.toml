@@ -42,6 +42,8 @@ getrandom = "0.4"
 # Live co-editing from the launcher (`--live-session`): the session and its native relay link.
 gridcraft-live = { workspace = true, features = ["native-hub"] }
 craft-live = { workspace = true }
+# The relay's refusal codes (a room of another build refuses the join: no fallback then).
+craft-collab = { workspace = true }
 # The runtime the relay link's sockets run on; already in the tree (craft-collab's native hub).
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 

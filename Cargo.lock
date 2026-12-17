@@ -2454,6 +2454,7 @@ version = "0.19.2"
 dependencies = [
  "arboard",
  "chrono",
+ "craft-collab",
  "craft-live",
  "craft-print",
  "craft-update",

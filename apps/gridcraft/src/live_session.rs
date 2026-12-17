@@ -20,6 +20,10 @@
 //!   `<session file>.fallback` first, then opens the launcher's copy on its own and says why: the
 //!   launcher then checks the file out and uploads the saves. Once the window has been live it
 //!   never falls back; a later drop reconnects.
+//! - Except when the relay refuses because the room edits with another build
+//!   ([`craft_collab::REFUSED_SCHEMA`]): others edit the file live right now, so the window never
+//!   falls back to the copy. It stays on the room, read-only, joins no more, and says
+//!   [`NEWER_BUILD_TEXT`].
 //!
 //! The ticket is never logged.
 
@@ -47,6 +51,11 @@ pub const RETRYING_TEXT: &str = "Reconnecting…";
 
 /// The status once the retry was refused too.
 pub const REFUSED_TEXT: &str = "Not live: the server did not accept this window's ticket. Changes made here are not shared.";
+
+/// The status, and the notice, when the relay refused the join because the room edits with
+/// another build ([`craft_collab::REFUSED_SCHEMA`]): the workbook stays read-only on the room, and
+/// the window never falls back to the copy, which would be edited next to the live room.
+pub const NEWER_BUILD_TEXT: &str = "This file is being edited live with a newer version. Update udinCraft, then reopen the file.";
 
 /// How long the retry may take to join before the window says it is not live: a native link
 /// waits 10 s for the relay's answer.
@@ -218,6 +227,10 @@ impl DesktopLive {
             self.done = true;
             return;
         }
+        if self.falling_back.is_none() && refused_by_another_build(app) {
+            self.stay_read_only(app);
+            return;
+        }
         self.give_up(app, now);
         let rewrite = self.watch.poll(now);
         self.take(app, rewrite, now);
@@ -233,7 +246,28 @@ impl DesktopLive {
     }
 }
 
+/// Whether the relay refused the link because the room edits with another build of GridCraft.
+fn refused_by_another_build(app: &SheetApp) -> bool {
+    app.live().is_some_and(|lu| {
+        matches!(lu.live().status(), LiveStatus::Refused(_)) && lu.live().core().refused_code() == Some(craft_collab::REFUSED_SCHEMA)
+    })
+}
+
 impl DesktopLive {
+    /// The room edits with another build: as the web app does, the workbook stays on the room with
+    /// editing off, and the window neither falls back to the copy (it would be edited next to the
+    /// live room, and the launcher would upload it) nor joins again (a later ticket would only be
+    /// refused, or start a new room from this window's older copy). Says [`NEWER_BUILD_TEXT`].
+    fn stay_read_only(&mut self, app: &mut SheetApp) {
+        log::warn!("live: the room edits with another build; the workbook stays read-only");
+        self.done = true;
+        if let Some(lu) = app.live_mut() {
+            lu.set_link_note(Some(NEWER_BUILD_TEXT));
+        }
+        let text = app.ui.language.tr(NEWER_BUILD_TEXT).to_owned();
+        app.notice = Some(Notice { text, kind: NoticeKind::Warning, action: None });
+    }
+
     /// Acts on what the watch read: a fresh ticket goes to the link (a fresh try, too, after a
     /// refusal), an end ends the session.
     fn take(&mut self, app: &mut SheetApp, rewrite: Option<Rewrite>, now: f64) {
@@ -445,6 +479,58 @@ mod tests {
         let path = d.join("gone.json");
         assert!(open(&path, Some(&d.join("Plan.xlsx")), &mut Session::new()).is_err());
         assert!(!reason(&path).is_empty(), "the launcher still hears of it");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_room_of_another_build_keeps_the_workbook_read_only_and_never_falls_back_to_the_copy() {
+        use craft_live::testing::{MemRelay, ROOM};
+        let d = dir("schema");
+        let (path, working, bytes) = unreachable(&d);
+        let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        j["room"] = serde_json::json!(ROOM);
+        std::fs::write(&path, j.to_string()).unwrap();
+        let relay = MemRelay::new();
+        let hub = relay.connect("alice", "Alice", true);
+        let link = hub.clone();
+        let file = SessionFile::load(&path).unwrap();
+        let mut session = Session::new();
+        let (live, mut desk) = start_on(&path, &file, &working, &mut session, DynHub(Box::new(hub)), None).expect("starts");
+        let services = gridcraft_ui_egui::Services { live: Some(live), room_saves: true, ..Default::default() };
+        let mut app = SheetApp::new(session, services);
+        // The relay refuses the join and closes the link, as it does for a room of another build.
+        relay.drop_link(&link);
+        relay.refuse(
+            &link,
+            craft_collab::REFUSED_SCHEMA,
+            "this file is being edited live by another app or version (gridcraft/1_r9); reopen it once that session has ended",
+        );
+        relay.drop_link_after_read(&link);
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        while t < JOIN_GIVE_UP_SECS + 3.0 {
+            t += 0.5;
+            frame(&ctx, &mut app, &mut desk, t);
+        }
+        assert!(!gridcraft_live::desktop::fallback_path(&path).exists(), "the launcher is never told to upload the copy");
+        assert!(app.live().is_some(), "the window stays on the room, not on a copy of its own");
+        assert_eq!(status(&app), (NEWER_BUILD_TEXT.to_owned(), true), "the status says what to do");
+        let told = app.notice.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+        assert_eq!(told, NEWER_BUILD_TEXT, "and so does the notice");
+        assert!(app.run("cell.set", serde_json::json!({"cell": "A2", "input": "7"})).is_err(), "no edits");
+        assert!(
+            app.session.documents().iter().all(|doc| doc.path.as_deref().map(Path::new) != Some(working.as_path())),
+            "the copy is not open for saving"
+        );
+        assert_eq!(std::fs::read(&working).unwrap(), bytes, "the working copy is untouched");
+        // A fresh ticket from the launcher is not handed on: the window does not join again.
+        rewrite(&path, "e30.later");
+        while t < JOIN_GIVE_UP_SECS + 3.0 + WATCH_SECS * 2.0 {
+            t += 0.5;
+            frame(&ctx, &mut app, &mut desk, t);
+        }
+        assert_eq!(relay.tokens(&link), Vec::<String>::new(), "no reconnect with the new ticket");
+        assert!(!gridcraft_live::desktop::fallback_path(&path).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
