@@ -19,6 +19,7 @@ mod control_server;
 mod graphics;
 mod live_session;
 mod logging;
+mod mention_net;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod opener;

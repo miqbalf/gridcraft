@@ -29,6 +29,7 @@ fn host() -> (MentionHost, Posted, MentionInbox) {
             Ok(())
         }),
         inbox: inbox.clone(),
+        doc: None,
     };
     (host, posted, inbox)
 }
@@ -154,6 +155,34 @@ fn a_solo_comment_sends_its_mention_once_and_need_share_asks_before_sharing() {
     assert!(h.query_by_label("Bob can't open this file.").is_none());
     h.run_steps(10);
     assert_eq!(posted.lock().unwrap().iter().filter(|o| matches!(o, MentionOut::Send(_))).count(), 1, "sent once");
+}
+
+#[test]
+fn a_host_for_one_workbook_gives_the_others_no_picker_and_sends_nothing_for_them() {
+    let (mut host, posted, inbox) = host();
+    let mut session = Session::new();
+    session.new_workbook();
+    let served = session.active().unwrap().uid;
+    session.new_workbook();
+    assert_ne!(session.active().unwrap().uid, served, "another workbook is active");
+    host.doc = Some(served);
+    let app = crate::common::prepare(SheetApp::new(session, Services { mentions: Some(host), ..Services::default() }));
+    inbox.lock().unwrap().push(MentionIn::Host { mentions: true, focus_comment: None });
+    let mut h = harness(app);
+    h.state_mut().run("review.newComment", json!({"cell": "B2", "text": "@Bob look", "mentions": [bob().mention.to_json()]})).unwrap();
+    h.run_steps(5);
+    assert_eq!(sends(&posted), 0, "a comment in another workbook tells nobody");
+    h.state_mut().open_dialog("comment", json!({"threaded": true}));
+    h.run_steps(3);
+    type_text(&mut h, "Hi @an");
+    h.run_steps(30);
+    assert!(searches(&posted).is_empty(), "no picker in another workbook");
+    h.state_mut().dialog = None;
+    let i = h.state().session.document_index(served).unwrap();
+    h.state_mut().session.set_active(i);
+    h.state_mut().run("review.newComment", json!({"cell": "B2", "text": "@Bob look", "mentions": [bob().mention.to_json()]})).unwrap();
+    h.run_steps(5);
+    assert_eq!(sends(&posted), 1, "the served workbook's mention goes");
 }
 
 #[test]

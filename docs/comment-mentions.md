@@ -70,6 +70,21 @@ or the uid or address (`crates/ui-egui/src/mentions.rs`: `error_text`, `skip_tex
 A `mail_failed` for a user who is also in `sent` was notified: the window says the email could not
 be sent, not that the mention failed. `self`, `invalid` and `already_sent` are not told.
 
+## Desktop (live session)
+
+A file the udinCraft launcher opens live (`--live-session`) has mentions too, for that workbook
+only (`apps/gridcraft/src/mention_net.rs`). There is no page: the window calls craft_office's
+assist routes itself, `GET /index.php/apps/craft_office/assist/v1/mentions/search?fileId=&q=` and
+`POST …/mentions/notify` and `…/mentions/share`, with the bodies, caps and 20 s timeout of the
+page's bridge, the session's `fileId`, and the launcher's assist token in `X-Craft-Assist-Token`.
+The token is the session file's `assist` (`token`, `expiresAt`), which the launcher renews with
+the ticket; the window reads the file again every 2 s. Mentions are on only while it holds a
+usable token for an https server (http only on this computer); a 401 retires the token until the
+launcher writes a new one. Answers and HTTP statuses become the page's messages and error codes
+(`crates/ui-egui/src/mentions/wire.rs`), so the window reads them alike. Each request runs on a
+thread of its own; no redirect is followed; the token is never logged. Other workbooks open in
+the same window, and a window without a live session, have no picker.
+
 ## Not done here
 
 - Notes (the legacy kind) take no mentions; only threaded comments do.

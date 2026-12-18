@@ -111,10 +111,22 @@ pub enum MentionIn {
 pub type MentionInbox = Arc<Mutex<Vec<MentionIn>>>;
 type Post = Box<dyn Fn(&MentionOut) -> Result<(), String>>;
 
-/// The hosting page's side of mentions (web, `?host=parent`).
+/// The host's side of mentions: the hosting page (web, `?host=parent`), or the desktop's
+/// craft_office routes for the file of a live session.
 pub struct MentionHost {
     pub post: Post,
     pub inbox: MentionInbox,
+    /// The workbook (`DocState::uid`) the host's file is, when it serves only that one (the
+    /// desktop's live session: its server knows that file alone); `None` serves every workbook.
+    pub doc: Option<u64>,
+}
+
+impl MentionHost {
+    /// Whether comments in workbook `doc` get the picker and their mentions sent.
+    #[must_use]
+    pub fn serves(&self, doc: u64) -> bool {
+        self.doc.is_none_or(|d| d == doc)
+    }
 }
 
 /// The anchor of a comment entry, for the page's deep link (`focusComment`).
@@ -620,6 +632,8 @@ pub fn person_from_json(v: &Json) -> Option<Person> {
     let detail = v.get("detail").and_then(Json::as_str).unwrap_or_default().chars().take(200).collect();
     Some(Person { mention, detail, access: v.get("access").and_then(Json::as_bool).unwrap_or(true) })
 }
+
+pub mod wire;
 
 #[cfg(test)]
 mod tests;

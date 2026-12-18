@@ -1,5 +1,5 @@
+use crate::mentions::{MentionIn, MentionOut, Request};
 use gridcraft_engine::model::{Mention, MentionKind};
-use gridcraft_ui_egui::mentions::{MentionIn, MentionOut, Request};
 use serde_json::{Value as Json, json};
 
 use super::{build, parse, wants};

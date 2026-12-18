@@ -7,7 +7,7 @@ use gridcraft_ui_egui::mentions::{MentionHost, MentionInbox, MentionOut};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 
-use crate::mention_msg::{build, parse, wants};
+use gridcraft_ui_egui::mentions::wire::{build, parse, wants};
 
 /// The mention bridge to the framing parent, or `None` on an unframed page or a parent on
 /// another origin (and in page mode, which has no mentions).
@@ -48,5 +48,5 @@ pub fn connect(ctx: egui::Context) -> Option<MentionHost> {
         let message = js_sys::JSON::parse(&build(out)).map_err(|_| "couldn't build the message".to_string())?;
         parent.post_message(&message, &origin).map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
     });
-    Some(MentionHost { post, inbox })
+    Some(MentionHost { post, inbox, doc: None })
 }

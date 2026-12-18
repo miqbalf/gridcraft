@@ -88,6 +88,9 @@ pub struct DesktopLive {
     rejoin: Rejoin,
     /// Seconds on a clock that runs while the window is hidden (not egui's input time).
     clock: Box<dyn FnMut() -> f64>,
+    /// Comment @mentions over the server's assist routes, once the first frame gave a context
+    /// ([`crate::mention_net`]); gone with the live workbook.
+    mentions: Option<crate::mention_net::MentionNet>,
     /// Kept for the link's sockets; dropped with the window.
     _rt: Option<tokio::runtime::Runtime>,
 }
@@ -147,6 +150,7 @@ fn start_on(
             told_not_saving: false,
             rejoin: Rejoin::Idle,
             clock: monotonic(),
+            mentions: None,
             _rt: rt,
         },
     ))
@@ -216,11 +220,12 @@ impl DesktopLive {
     /// Once a frame: a fresh ticket from the launcher goes to the link; a rewrite for another
     /// room or with less access ends the session.
     pub fn frame(&mut self, app: &mut SheetApp, ctx: &egui::Context) {
+        // Not `ctx.input(|i| i.time)`: that stops while the window is hidden or covered.
+        let now = (self.clock)();
+        self.mentions_frame(app, ctx, now);
         if self.done {
             return;
         }
-        // Not `ctx.input(|i| i.time)`: that stops while the window is hidden or covered.
-        let now = (self.clock)();
         // The copy is open already (`give_up`); said once the live session's own ending is shown.
         if let Some(why) = self.falling_back.as_ref().filter(|_| app.live().is_none()) {
             tell_not_live(app, why);
@@ -243,6 +248,27 @@ impl DesktopLive {
         }
         self.told_not_saving = !saving;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(gridcraft_live::desktop::WATCH_SECS));
+    }
+}
+
+impl DesktopLive {
+    /// Comment @mentions for the live workbook, while there is one and the window has not fallen
+    /// back to the copy: the host serves that workbook only, with the session file's assist token.
+    fn mentions_frame(&mut self, app: &mut SheetApp, ctx: &egui::Context, now: f64) {
+        let doc = app.live().map(|lu| lu.live().doc()).filter(|_| self.falling_back.is_none());
+        let Some(doc) = doc else {
+            if self.mentions.take().is_some() {
+                app.services.mentions = None;
+            }
+            return;
+        };
+        let net = self
+            .mentions
+            .get_or_insert_with(|| crate::mention_net::MentionNet::new(self.session_file.clone(), crate::mention_net::https(), ctx.clone()));
+        if app.services.mentions.is_none() {
+            app.services.mentions = Some(net.host(doc));
+        }
+        net.frame(now);
     }
 }
 

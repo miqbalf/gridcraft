@@ -69,7 +69,8 @@ impl SheetApp {
             m.insert("id".into(), json!(entry));
         }
         let new = new_mentions(&params, &before);
-        let expect = (self.services.mentions.is_some() && !new.is_empty()).then_some((doc.uid, entry, new));
+        let served = self.services.mentions.as_ref().is_some_and(|h| h.serves(doc.uid));
+        let expect = (served && !new.is_empty()).then_some((doc.uid, entry, new));
         (params, expect)
     }
 
@@ -234,7 +235,8 @@ pub(crate) fn mention_text(
     edit: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
 ) -> egui::Response {
     let id = egui::Id::unique(("gridcraft.mention", field));
-    let enabled = app.services.mentions.is_some() && app.mentions.borrow().enabled;
+    let served = app.services.mentions.as_ref().is_some_and(|h| app.session.active().is_some_and(|d| h.serves(d.uid)));
+    let enabled = served && app.mentions.borrow().enabled;
     if !enabled {
         return ui.add(edit(field_of(text, multiline).id(id)));
     }
