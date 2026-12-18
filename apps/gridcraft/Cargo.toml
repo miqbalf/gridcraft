@@ -46,6 +46,9 @@ craft-live = { workspace = true }
 craft-collab = { workspace = true }
 # The runtime the relay link's sockets run on; already in the tree (craft-collab's native hub).
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
+# Comment @mentions (MN1, `mention_net`): craft_office's assist routes over HTTPS. Already in the
+# build through craft-update, at this version (rustls).
+ureq = "3.5"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 arboard = { workspace = true, features = ["image-data", "wayland-data-control"] }

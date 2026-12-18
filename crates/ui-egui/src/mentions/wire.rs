@@ -1,11 +1,13 @@
 //! The `gridcraft:` mention messages as JSON (MN1; the contract is craft_office's
 //! `docs/superpowers/specs/2026-12-16-comment-mentions-design.md`): what the page sends is checked
-//! field by field and capped, and what the app sends is built as the page reads it. Pure, so it
-//! runs natively; `mention` (wasm) does the posting.
+//! field by field and capped, and what the app sends is built as the page reads it. Pure: the web
+//! app's `mention` (wasm) posts and listens with it, and the desktop's mention host turns the
+//! server's answers into these messages as the page does.
 
 use gridcraft_engine::model::Mention;
-use gridcraft_ui_egui::mentions::{MAX_ROWS, MentionIn, MentionOut, Person, Request, mentions_json, person_from_json};
 use serde_json::{Value as Json, json};
+
+use super::{MAX_ROWS, MentionIn, MentionOut, Person, Request, mentions_json, person_from_json};
 
 const PREFIX: &str = "gridcraft:";
 /// The longest `focusComment` anchor taken (the contract's 512).
