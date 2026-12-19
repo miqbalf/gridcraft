@@ -12,7 +12,7 @@ workspace = true
 # The shared capture slot (`craft_ui::capture`) and `craft_ui::presence`. This is the
 # miqbalf/craft-libs revision `craft-web-host` and `craft-share` use (the fork's main, which holds
 # feat/save-as and feat/share-hook); it departs from AGENTS.md rule 10 by owner decision (as for WordCraft).
-craft-ui = { git = "https://github.com/miqbalf/craft-libs", rev = "3e44705e862d2b26bb74dd4d44e492c89fc4bffe" }
+craft-ui = { git = "https://github.com/miqbalf/craft-libs", rev = "e79bf99bc0286b36e745d57aef6d2fbe21806380" }
 gridcraft-engine = { workspace = true }
 # Live co-editing (layer 6, below this crate in `xtask layers`): the session this window pumps and
 # routes its commands through (`live.rs`).
@@ -20,7 +20,7 @@ gridcraft-live = { workspace = true }
 craft-collab = { workspace = true }
 craft-live = { workspace = true }
 # The shared Share hook and Save As = Export flow (miqbalf/craft-libs main, until merged upstream).
-craft-share = { git = "https://github.com/miqbalf/craft-libs", rev = "3e44705e862d2b26bb74dd4d44e492c89fc4bffe", version = "0.1.0" }
+craft-share = { git = "https://github.com/miqbalf/craft-libs", rev = "e79bf99bc0286b36e745d57aef6d2fbe21806380", version = "0.1.0" }
 gridcraft-chart = { workspace = true }
 # `monochrome_emoji_fonts` restores the Noto Emoji and emoji-icon faces that 0.37 moved behind
 # this feature. The UI draws ✕, ◀, ↘ and 📋 as text; without these faces the strict kittest

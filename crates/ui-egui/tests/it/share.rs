@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use egui::Key;
 use egui_kittest::kittest::Queryable as _;
 use gridcraft_ui_egui::craft_share::{self, ShareRoute};
-use gridcraft_ui_egui::{Inbox, Services, SheetApp, control};
+use gridcraft_ui_egui::{Inbox, LiveShare, Services, SheetApp, control};
 use serde_json::json;
 
 type Harness = egui_kittest::Harness<'static, SheetApp>;
@@ -340,4 +340,62 @@ fn a_workbook_that_becomes_synced_gets_share_without_reopening() {
     click_title_bar_share(&mut h);
     assert_eq!(log.lock().unwrap().urls, vec![craft_share::sharing_url("https://cloud.example.test", "/Budget.xlsx")]);
     assert!(!no_nextcloud_shown(&h));
+}
+
+/// The launcher's Nextcloud file, as its live session describes it (`craft_share::live_route`).
+fn launcher_file() -> ShareRoute {
+    ShareRoute::NextcloudFile { server: "https://cloud.example.test".into(), file_id: 42, remote_path: "/Team/Plan.xlsx".into() }
+}
+
+fn launcher_file_url() -> String {
+    craft_share::file_sharing_url("https://cloud.example.test", 42, "/Team/Plan.xlsx")
+}
+
+#[test]
+fn share_on_the_live_workbook_opens_the_launchers_file_in_nextcloud() {
+    let log = Log::default();
+    // The launcher's working copy lies in no folder the Nextcloud client syncs.
+    let mut h = harness(desktop(&log), Some("/home/u/.cache/udincraft/Plan.xlsx"));
+    let doc = h.state().session.active().unwrap().uid;
+    h.state_mut().services.live_share = Some(LiveShare { doc, route: launcher_file() });
+    h.run_steps(3);
+    click_title_bar_share(&mut h);
+    assert_eq!(log.lock().unwrap().urls, vec![launcher_file_url()], "the file itself, with its details, in the browser");
+    assert!(!no_nextcloud_shown(&h));
+    let response = control_share(&mut h);
+    assert_eq!(response["result"]["shared"], "browser", "{response}");
+    assert_eq!(response["result"]["url"], launcher_file_url().as_str(), "{response}");
+    nothing_else(&h, &log);
+}
+
+#[test]
+fn the_live_share_serves_only_the_live_workbook() {
+    let log = Log::default();
+    // The live workbook has no path of its own (the room saves it).
+    let mut h = harness(desktop(&log), None);
+    let live = h.state().session.active().unwrap().uid;
+    h.state_mut().services.live_share = Some(LiveShare { doc: live, route: launcher_file() });
+    // Another workbook in the same window, in a folder the Nextcloud client syncs: the desktop route.
+    h.state_mut().run("file.new", json!({})).unwrap();
+    let synced = h.state().session.active().unwrap().uid;
+    assert_ne!(synced, live);
+    h.state_mut().session.active_mut().unwrap().path = Some("/home/u/Nextcloud/Team/Budget.xlsx".into());
+    h.run_steps(3);
+    click_title_bar_share(&mut h);
+    assert_eq!(log.lock().unwrap().urls, vec![craft_share::sharing_url("https://cloud.example.test", "/Team/Budget.xlsx")]);
+    // And one in no synced folder: "No Nextcloud connected", never the launcher's file.
+    h.state_mut().run("file.new", json!({})).unwrap();
+    h.state_mut().session.active_mut().unwrap().path = Some("/home/u/Documents/Notes.xlsx".into());
+    h.run_steps(3);
+    click_title_bar_share(&mut h);
+    assert!(no_nextcloud_shown(&h), "a workbook that is not the launcher's file");
+    assert_eq!(log.lock().unwrap().urls.len(), 1);
+    // Back on the live workbook: the launcher's file.
+    h.state_mut().toast = None;
+    h.state_mut().run("window.activate", json!({"doc": live})).unwrap();
+    h.run_steps(3);
+    click_title_bar_share(&mut h);
+    assert_eq!(log.lock().unwrap().urls.last(), Some(&launcher_file_url()));
+    assert!(!no_nextcloud_shown(&h));
+    nothing_else(&h, &log);
 }

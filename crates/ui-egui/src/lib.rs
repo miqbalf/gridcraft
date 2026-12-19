@@ -102,7 +102,7 @@ pub use clock::{monotonic_ms, now_ms};
 /// The shared Share hook (`ShareRoute`, `desktop_route`, `sharing_url`, `NO_NEXTCLOUD`), at the
 /// revision this crate pins, for the desktop and web shells.
 pub use craft_share;
-pub use services::{Chrome, Inbox, SaveCopy, Services, TextInbox};
+pub use services::{Chrome, Inbox, LiveShare, SaveCopy, Services, TextInbox};
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
 pub mod desktop_theme;
 

@@ -96,6 +96,20 @@ pub struct Services {
     /// Desktop: where Share goes for a workbook saved at a path (`craft_share::desktop_route`:
     /// Nextcloud sharing in the browser for a file in a folder the Nextcloud client syncs).
     pub share_route: Option<ShareRoute>,
+    /// Desktop live session: where Share goes for the launcher's file (`craft_share::live_route`).
+    /// It serves the live workbook alone; every other workbook keeps [`Services::share_route`].
+    pub live_share: Option<LiveShare>,
+}
+
+/// Share for the one workbook a desktop live session edits: the launcher's Nextcloud file, as its
+/// session file describes it (`craft_share::live_route`). Like
+/// [`crate::mentions::MentionHost::doc`], it serves that workbook alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveShare {
+    /// The live workbook (`DocState::uid`).
+    pub doc: u64,
+    /// Where Share goes for it (`craft_share::ShareRoute::NextcloudFile`).
+    pub route: craft_share::ShareRoute,
 }
 
 /// Shared queue of files read asynchronously (browser file picker, drag and drop).

@@ -15,6 +15,9 @@
 //!   too it says it is not live, until the launcher hands a fresh ticket.
 //! - Save on the live workbook is the room's (`Services::room_saves`): nothing is written or
 //!   uploaded from here. Save As and the exports write local files.
+//! - Share on the live workbook opens the launcher's Nextcloud file with its sharing in the
+//!   browser (`craft_share::live_route` on the session file, `Services::live_share`); the other
+//!   workbooks in the window keep the desktop route.
 //! - When the session can't start (an unusable session file, no or another base, a relay that
 //!   refuses the ticket or is not reached within [`JOIN_GIVE_UP_SECS`]), the window writes
 //!   `<session file>.fallback` first, then opens the launcher's copy on its own and says why: the
@@ -33,8 +36,9 @@ use craft_live::LiveStatus;
 use gridcraft_engine::Session;
 use gridcraft_live::desktop::{Rewrite, SessionFile, SessionWatch};
 use gridcraft_live::{BaseFile, GridLive, schema};
+use gridcraft_ui_egui::craft_share::{self, ShareRoute};
 use gridcraft_ui_egui::live::{DynHub, Live};
-use gridcraft_ui_egui::{Notice, NoticeKind, SheetApp};
+use gridcraft_ui_egui::{LiveShare, Notice, NoticeKind, SheetApp};
 
 /// Told when the session could not start; `{error}` says why.
 pub const NOT_LIVE_TEXT: &str =
@@ -91,6 +95,9 @@ pub struct DesktopLive {
     /// Comment @mentions over the server's assist routes, once the first frame gave a context
     /// ([`crate::mention_net`]); gone with the live workbook.
     mentions: Option<crate::mention_net::MentionNet>,
+    /// Where Share goes for the live workbook: the launcher's file, read from the session file
+    /// once at the start (its server, file id and path never change in a session).
+    share: Option<ShareRoute>,
     /// Kept for the link's sockets; dropped with the window.
     _rt: Option<tokio::runtime::Runtime>,
 }
@@ -151,6 +158,7 @@ fn start_on(
             rejoin: Rejoin::Idle,
             clock: monotonic(),
             mentions: None,
+            share: craft_share::live_route(session_file),
             _rt: rt,
         },
     ))
@@ -223,6 +231,7 @@ impl DesktopLive {
         // Not `ctx.input(|i| i.time)`: that stops while the window is hidden or covered.
         let now = (self.clock)();
         self.mentions_frame(app, ctx, now);
+        self.share_frame(app);
         if self.done {
             return;
         }
@@ -269,6 +278,15 @@ impl DesktopLive {
             app.services.mentions = Some(net.host(doc));
         }
         net.frame(now);
+    }
+
+    /// Share for the live workbook, while there is one and the window has not fallen back to the
+    /// copy: the launcher's file, for that workbook only ([`LiveShare`]).
+    fn share_frame(&self, app: &mut SheetApp) {
+        let doc = app.live().map(|lu| lu.live().doc()).filter(|_| self.falling_back.is_none() && self.share.is_some());
+        if app.services.live_share.as_ref().map(|live| live.doc) != doc {
+            app.services.live_share = doc.zip(self.share.clone()).map(|(doc, route)| LiveShare { doc, route });
+        }
     }
 }
 
@@ -453,6 +471,7 @@ mod tests {
         assert!(app.run("cell.set", serde_json::json!({"cell": "A2", "input": "lost?"})).is_err(), "no edit either");
         frame(&ctx, &mut app, &mut desk, 1.0);
         assert!(!gridcraft_live::desktop::fallback_path(&path).exists(), "not given up yet");
+        assert!(app.services.live_share.is_some(), "Share knows the launcher's file while the window waits for the room");
         // Past the join wait: the launcher is told, then the copy opens on its own.
         frame(&ctx, &mut app, &mut desk, JOIN_GIVE_UP_SECS + 1.0);
         // Never a frame without a workbook: the window closes with its last one, and the app with it.
@@ -464,6 +483,7 @@ mod tests {
         let told = app.notice.as_ref().map(|n| n.text.clone()).unwrap_or_default();
         assert!(told.contains("could not be reached"), "the window says why it isn't live: {told:?}");
         assert!(app.live().is_none(), "no longer live");
+        assert!(app.services.live_share.is_none(), "the copy on its own is no longer the launcher's live file");
         let doc = app.session.active().expect("the copy is open");
         assert_eq!(doc.path.as_deref().map(Path::new), Some(working.as_path()), "the launcher's copy, saved where it lies");
         let a1 = doc.wb.sheet(0).and_then(|s| s.cell(gridcraft_engine::core::CellRef::new(0, 0))).map(|c| c.value.clone());
@@ -649,6 +669,59 @@ mod tests {
         busy(&mut app, &mut desk, 0.5, 0.016);
         assert_eq!(status(&app), ("Live".to_owned(), false));
         app.run("cell.set", serde_json::json!({"cell": "A2", "input": "7"})).expect("edits go to the room again");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Share on the live workbook opens the launcher's file in Nextcloud (its file id, read from
+    /// the session file); another workbook in the same window keeps its own route.
+    #[test]
+    fn share_on_the_live_workbook_opens_the_launchers_file_and_other_workbooks_keep_their_own() {
+        use craft_live::testing::{MemRelay, ROOM};
+        let d = dir("share");
+        let (path, working, _) = unreachable(&d);
+        let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        j["room"] = serde_json::json!(ROOM);
+        j["server"] = serde_json::json!("https://cloud.example");
+        j["fileId"] = serde_json::json!(7);
+        j["path"] = serde_json::json!("/Docs/Q1/Plan.xlsx");
+        std::fs::write(&path, j.to_string()).unwrap();
+        let relay = MemRelay::new();
+        let hub = relay.connect("alice", "Alice", true);
+        let file = SessionFile::load(&path).unwrap();
+        let mut session = Session::new();
+        let (live, mut desk) = start_on(&path, &file, &working, &mut session, DynHub(Box::new(hub)), None).expect("starts");
+        let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let opened = urls.clone();
+        let services = gridcraft_ui_egui::Services {
+            live: Some(live),
+            room_saves: true,
+            open_url: Some(Box::new(move |url: &str| opened.lock().unwrap().push(url.to_owned()))),
+            // The launcher's copy lies in no folder the Nextcloud desktop client syncs.
+            share_route: Some(Box::new(|_: &Path| ShareRoute::None)),
+            ..Default::default()
+        };
+        let mut app = SheetApp::new(session, services);
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        for _ in 0..5 {
+            t += 0.1;
+            frame(&ctx, &mut app, &mut desk, t);
+        }
+        assert_eq!(status(&app).0, "Live");
+        let live_doc = app.live().expect("live").live().doc();
+        assert_eq!(app.session.active().map(|doc| doc.uid), Some(live_doc));
+        let shared = app.run("file.share", serde_json::json!({})).expect("Share runs");
+        let url = craft_share::file_sharing_url("https://cloud.example", 7, "/Docs/Q1/Plan.xlsx");
+        assert_eq!(shared["url"], url.as_str(), "{shared}");
+        assert_eq!(*urls.lock().unwrap(), [url]);
+        // Another workbook in the window is not the launcher's file.
+        app.run("file.new", serde_json::json!({})).expect("a new workbook");
+        t += 0.1;
+        frame(&ctx, &mut app, &mut desk, t);
+        assert_ne!(app.session.active().map(|doc| doc.uid), Some(live_doc));
+        let shared = app.run("file.share", serde_json::json!({})).expect("Share runs");
+        assert_eq!(shared["shared"], false, "{shared}");
+        assert_eq!(urls.lock().unwrap().len(), 1, "no browser for a workbook that is not the launcher's");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
