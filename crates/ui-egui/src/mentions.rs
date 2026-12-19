@@ -163,26 +163,34 @@ pub fn excerpt(text: &str) -> String {
 
 /// The `@` being typed: the character index of the `@` and the text after it up to the caret.
 /// Only an `@` at the start or after a space or an opening bracket counts (not one inside an
-/// address), and the query is at most [`MAX_QUERY_CHARS`] characters with no line break.
+/// address), and the query is at most [`MAX_QUERY_CHARS`] characters with no line break. An
+/// email address typed after the `@` (`@bob@x.org`) is one query, `bob@x.org`, so the page can
+/// offer the address: the query then holds that one `@` and no space.
 #[must_use]
 pub fn active_query(text: &str, caret: usize) -> Option<(usize, String)> {
     let chars: Vec<char> = text.chars().collect();
     let caret = caret.min(chars.len());
     let mut i = caret;
+    let mut inner = false;
     while i > 0 {
         i -= 1;
         let c = chars[i];
-        if c == '\n' || caret - i > MAX_QUERY_CHARS + 1 {
+        if c == '\n' || caret - i > MAX_QUERY_CHARS + 1 || (inner && c.is_whitespace()) {
             return None;
         }
         if c == '@' {
             let starts = i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], '(' | '[' | '{' | '"' | '\'');
             if !starts {
-                return None;
+                // The `@` inside an address: look on for the one that starts the word.
+                if inner {
+                    return None;
+                }
+                inner = true;
+                continue;
             }
             let q: String = chars[i + 1..caret].iter().collect();
-            // A name is typed without a leading space.
-            if q.starts_with(char::is_whitespace) {
+            // A name is typed without a leading space; an address has no space at all.
+            if q.starts_with(char::is_whitespace) || (inner && (q.starts_with('@') || q.contains(char::is_whitespace))) {
                 return None;
             }
             return Some((i, q));
