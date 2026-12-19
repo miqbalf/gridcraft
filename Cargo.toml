@@ -4,7 +4,7 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/gridcraft", "apps/gridcraft-cli", "xtask"]
 
 [workspace.package]
-version = "0.19.4"
+version = "0.19.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -42,10 +42,11 @@ craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "fe
 # craft-libs revision.
 # craft-update: app-specific pretend versions apply to startup and manual checks.
 # udinCraft: craft-update, craft-ui, craft-share, craft-web-host and craft-mcp-server come from
-# the miqbalf fork's main (3e44705e, which holds feat/save-as); craft-update's `fork` rules install
-# this fork's unsigned builds from its udincraft-v* releases. The others stay on storytold: their
-# revisions are not in the fork's main, so moving them would drop code.
-craft-update = { git = "https://github.com/miqbalf/craft-libs", rev = "3e44705e862d2b26bb74dd4d44e492c89fc4bffe", version = "=0.1.0", features = ["egui"] }
+# the miqbalf fork's main (e79bf99b, which holds feat/save-as and feat/share-live-file);
+# craft-update's `fork` rules install this fork's unsigned builds from its udincraft-v* releases.
+# The others stay on storytold: their revisions are not in the fork's main, so moving them would
+# drop code.
+craft-update = { git = "https://github.com/miqbalf/craft-libs", rev = "e79bf99bc0286b36e745d57aef6d2fbe21806380", version = "=0.1.0", features = ["egui"] }
 # PDF RunLength encoding; this revision also fixes the vendored JBIG2 dependency for Git consumers.
 craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "ff142b3ad58aa7306676749428f4f2f9b277b5dd", version = "0.1.0", default-features = false }
 craft-stream-codecs = { git = "https://github.com/storytold/craft-libs", rev = "f7e0d7fd5577e102b4634bcbe062e649eb68165f", version = "0.1.0" }
@@ -67,7 +68,7 @@ craft-xlsx = { git = "https://github.com/storytold/craft-libs", rev = "a20dfd162
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "a20dfd1623709b0bd9830106d3a92a1a443902e3", version = "0.1.0" }
 craft-xls = { git = "https://github.com/storytold/craft-libs", rev = "3b8e426a260695af840a2cd79a064d40778f939e", version = "0.1.0" }
 craft-drawingml = { git = "https://github.com/storytold/craft-libs", rev = "a20dfd1623709b0bd9830106d3a92a1a443902e3", version = "0.1.0" }
-craft-mcp-server = { git = "https://github.com/miqbalf/craft-libs", rev = "3e44705e862d2b26bb74dd4d44e492c89fc4bffe", version = "=0.1.0" }
+craft-mcp-server = { git = "https://github.com/miqbalf/craft-libs", rev = "e79bf99bc0286b36e745d57aef6d2fbe21806380", version = "=0.1.0" }
 
 # foundation
 thiserror = "2"

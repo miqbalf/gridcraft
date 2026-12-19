@@ -222,7 +222,8 @@ fn services() -> Services {
         runtime: Some(gridcraft_ui_egui::craft_share::export::Runtime::Desktop),
         open_url: Some(Box::new(|url: &str| open_with_system(url))),
         // Share: Nextcloud sharing in the browser for a workbook in a folder the Nextcloud client
-        // syncs; anywhere else "No Nextcloud connected".
+        // syncs; anywhere else "No Nextcloud connected". The workbook a live session from the
+        // launcher edits goes to the launcher's file instead (`live_session`, `Services::live_share`).
         // A workbook opened by a relative path is matched by its absolute one.
         share_route: Some(Box::new(|path: &std::path::Path| {
             gridcraft_ui_egui::craft_share::desktop_route(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))

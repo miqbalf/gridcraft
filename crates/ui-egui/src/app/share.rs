@@ -5,6 +5,8 @@
 //! opens a dialog of ours:
 //! - framed by a Nextcloud page that shares files ([`Services::host_share`]) and showing the file
 //!   that page opened: the page opens its sharing for it;
+//! - on the desktop, the workbook a live session from the launcher edits ([`Services::live_share`]):
+//!   the browser opens the launcher's Nextcloud file with its details (sharing) shown;
 //! - on the desktop, a workbook saved in a folder the Nextcloud desktop client syncs
 //!   ([`Services::share_route`]): the browser opens that file's sharing in Nextcloud;
 //! - anywhere else: "No Nextcloud connected" in a toast.
@@ -31,6 +33,11 @@ impl SheetApp {
             // only retitles it), and the page always shares the file it opened. DeckCraft also
             // compares the path, because its host saves set it (SH2 fix 1, review I3).
             return if self.services.host_doc == Some(doc.uid) { ShareRoute::NextcloudWebHost } else { ShareRoute::None };
+        }
+        // The launcher's live file is the live workbook alone (as `MentionHost::doc`); it has no
+        // synced path, and the other workbooks in the window keep the desktop route below.
+        if let Some(live) = self.services.live_share.as_ref().filter(|live| live.doc == doc.uid) {
+            return live.route.clone();
         }
         match (self.share_routes.get(&doc.uid), path) {
             (Some((at, route)), Some(path)) if at == path => route.clone(),
@@ -100,17 +107,22 @@ impl SheetApp {
                     }
                 }
             }
-            ShareRoute::NextcloudDesktop { server, remote_path, .. } => {
-                let url = craft_share::sharing_url(&server, &remote_path);
-                match &self.services.open_url {
-                    Some(open) => {
-                        open(&url);
-                        Ok(json!({"shared": "browser", "url": url}))
-                    }
-                    None => Ok(self.no_nextcloud()),
-                }
+            ShareRoute::NextcloudDesktop { server, remote_path, .. } => Ok(self.open_sharing(&craft_share::sharing_url(&server, &remote_path))),
+            ShareRoute::NextcloudFile { server, file_id, remote_path } => {
+                Ok(self.open_sharing(&craft_share::file_sharing_url(&server, file_id, &remote_path)))
             }
             ShareRoute::None => Ok(self.no_nextcloud()),
+        }
+    }
+
+    /// Opens Nextcloud's sharing at `url` in the browser; "No Nextcloud connected" without one.
+    fn open_sharing(&mut self, url: &str) -> Json {
+        match &self.services.open_url {
+            Some(open) => {
+                open(url);
+                json!({"shared": "browser", "url": url})
+            }
+            None => self.no_nextcloud(),
         }
     }
 
