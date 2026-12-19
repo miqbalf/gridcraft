@@ -578,6 +578,12 @@ pub const SHARE_FAILED_REASON_TEXT: &str = "the file could not be shared";
 pub const NOTIFY_FAILED_TEXT: &str = "the notification could not be delivered";
 pub const MAIL_FAILED_TEXT: &str = "the email could not be sent";
 pub const SESSION_EXPIRED_TEXT: &str = "your session has expired, reload the page and try again";
+/// The desktop's assist token is missing, expired or refused ([`SIGNED_OUT`]): there is no page
+/// to reload, the launcher signs in again.
+pub const SIGNED_OUT_TEXT: &str = "you're signed out, sign in through udinCraft Launcher";
+/// The desktop host's code for a missing or refused assist token (the page says
+/// `session_expired` instead).
+pub const SIGNED_OUT: &str = "signed_out";
 pub const PASSWORD_REQUIRED_TEXT: &str = "this server needs a password for sharing by email";
 pub const RATE_LIMITED_TEXT: &str = "they have already been told about this file many times today";
 /// Told for each person notified whose email could not be sent.
@@ -594,6 +600,7 @@ pub fn error_text(code: &str) -> &'static str {
         "not_found" => NOT_FOUND_TEXT,
         "busy" => BUSY_TEXT,
         "session_expired" => SESSION_EXPIRED_TEXT,
+        SIGNED_OUT => SIGNED_OUT_TEXT,
         "password_required" => PASSWORD_REQUIRED_TEXT,
         "rate_limited" => RATE_LIMITED_TEXT,
         "no_share_permission" => NO_SHARE_PERMISSION_TEXT,

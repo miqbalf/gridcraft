@@ -14,12 +14,15 @@
 //! - Each request runs on a thread of its own, never on the UI thread.
 //! - Requests go only to the session's server, which must be https (http only on this computer),
 //!   and follow no redirect. Neither the token nor a comment is ever logged; a failure logs its code.
+//! - One difference from the page: a refused or missing token is [`SIGNED_OUT`] (sign in through
+//!   the launcher), not the page's `session_expired`, which tells the user to reload a page the
+//!   desktop does not have.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use gridcraft_ui_egui::mentions::{MentionHost, MentionIn, MentionInbox, MentionOut, Request, mentions_json, wire};
+use gridcraft_ui_egui::mentions::{MentionHost, MentionIn, MentionInbox, MentionOut, Request, SIGNED_OUT, mentions_json, wire};
 use serde_json::{Map, Value as Json, json};
 
 /// The mention routes for the assist token, under the server's base URL. `index.php` works with
@@ -110,12 +113,14 @@ pub enum Call {
 /// body; `Err` when no answer came. Errors carry nothing, so nothing can quote the token.
 pub type Transport = Arc<dyn Fn(&Call, &str) -> Result<(u16, String), ()> + Send + Sync>;
 
-/// An HTTP status as the page's error code (`errorCode`).
+/// An HTTP status as the page's error code (`errorCode`), except that signed out is the
+/// desktop's [`SIGNED_OUT`].
 #[must_use]
 pub fn error_code(status: u16) -> &'static str {
     match status {
-        // Signed out (the token expired or was refused), or the request token expired.
-        401 | 412 => "session_expired",
+        // Signed out (the token expired or was refused), or the request token expired: the
+        // launcher's sign-in gives a new one.
+        401 | 412 => SIGNED_OUT,
         429 => "busy",
         400 => "bad_request",
         403 => "forbidden",
@@ -258,8 +263,8 @@ impl MentionNet {
         let post = Box::new(move |out: &MentionOut| {
             let creds = shared.lock().unwrap_or_else(PoisonError::into_inner).creds.clone();
             let Some(creds) = creds else {
-                // Signed out since the comment was written: said, as the page says it.
-                if let Some(m) = failed(kind(out), id_of(out), "session_expired") {
+                // Signed out since the comment was written: said, with the launcher to sign in.
+                if let Some(m) = failed(kind(out), id_of(out), SIGNED_OUT) {
                     inbox.lock().unwrap_or_else(PoisonError::into_inner).push(m);
                 }
                 return Ok(());
