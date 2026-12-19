@@ -120,8 +120,8 @@ fn a_share_posts_to_the_share_route_and_reads_what_failed() {
 #[test]
 fn statuses_become_the_pages_error_codes() {
     for (status, code) in [
-        (401, "session_expired"),
-        (412, "session_expired"),
+        (401, "signed_out"),
+        (412, "signed_out"),
         (429, "busy"),
         (400, "bad_request"),
         (403, "forbidden"),
@@ -180,6 +180,17 @@ fn next_answer(net: &MentionNet) -> MentionIn {
     panic!("no answer came");
 }
 
+/// A desktop window has no page to reload: every failure its host can give reads without one.
+#[test]
+fn no_desktop_failure_tells_the_user_to_reload_a_page() {
+    for status in [400, 401, 403, 404, 412, 429, 500, 503] {
+        let text = gridcraft_ui_egui::mentions::error_text(error_code(status));
+        assert!(!text.contains("page"), "{status}: {text}");
+    }
+    let signed_out = gridcraft_ui_egui::mentions::error_text(error_code(401));
+    assert!(signed_out.contains("udinCraft Launcher"), "a refused token sends the user to the launcher: {signed_out}");
+}
+
 #[test]
 fn mentions_follow_the_launchers_token_and_a_refused_one_turns_them_off() {
     let d = dir("follow");
@@ -193,14 +204,14 @@ fn mentions_follow_the_launchers_token_and_a_refused_one_turns_them_off() {
     let host = net.host(7);
     assert!(host.serves(7) && !host.serves(8), "only the live session's workbook");
     (host.post)(&MentionOut::Send(request())).unwrap();
-    assert_eq!(next_answer(&net), MentionIn::SendFailed { id: "m-1".into(), error: "session_expired".into() });
+    assert_eq!(next_answer(&net), MentionIn::SendFailed { id: "m-1".into(), error: "signed_out".into() });
     net.frame(0.5);
     assert_eq!(hosts(&net), vec![false], "the server refused the token: no picker");
     net.frame(5.0);
     assert!(hosts(&net).is_empty(), "the refused token stays unused while the file still holds it");
     // With no token, a send is answered at once and goes nowhere.
     (host.post)(&MentionOut::Send(request())).unwrap();
-    assert_eq!(next_answer(&net), MentionIn::SendFailed { id: "m-1".into(), error: "session_expired".into() });
+    assert_eq!(next_answer(&net), MentionIn::SendFailed { id: "m-1".into(), error: "signed_out".into() });
     assert_eq!(seen.lock().unwrap().len(), 1);
     // The launcher renews it.
     std::fs::write(&file, session_json("tok.2", later)).unwrap();

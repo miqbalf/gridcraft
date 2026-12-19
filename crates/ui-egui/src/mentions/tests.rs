@@ -255,6 +255,15 @@ fn the_codes_added_by_the_server_review_read_as_sentences() {
 }
 
 #[test]
+fn signed_out_on_the_desktop_names_the_launcher_and_the_web_keeps_its_page() {
+    let desktop = error_text("signed_out");
+    assert_ne!(desktop, UNAVAILABLE_TEXT, "a code this build knows");
+    assert!(desktop.contains("udinCraft Launcher") && !desktop.contains("page"), "{desktop}");
+    assert!(!desktop.contains('_'), "no raw code in {desktop}");
+    assert!(error_text("session_expired").contains("reload the page"), "the web app's wording stays");
+}
+
+#[test]
 fn a_user_notified_without_the_email_is_not_a_failed_mention() {
     let mut m = Mentions::default();
     let mail = Mention::new(MentionKind::Email, "guest@example.org", "Guest").unwrap();
