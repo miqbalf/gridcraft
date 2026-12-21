@@ -119,15 +119,9 @@ fn a_share_posts_to_the_share_route_and_reads_what_failed() {
 
 #[test]
 fn statuses_become_the_pages_error_codes() {
-    for (status, code) in [
-        (401, "signed_out"),
-        (412, "signed_out"),
-        (429, "busy"),
-        (400, "bad_request"),
-        (403, "forbidden"),
-        (404, "not_found"),
-        (500, "unavailable"),
-    ] {
+    for (status, code) in
+        [(401, "signed_out"), (412, "signed_out"), (429, "busy"), (400, "bad_request"), (403, "forbidden"), (404, "not_found"), (500, "unavailable")]
+    {
         let (t, _) = fake(status, Json::Null);
         let a = answer(&t, &creds(), &MentionOut::Send(request()));
         assert_eq!(a.message, Some(MentionIn::SendFailed { id: "m-1".into(), error: code.into() }), "{status}");
